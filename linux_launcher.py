@@ -12,8 +12,9 @@ Architecture:
   * https_proxy on 127.0.0.1:443          (daemon thread, in-process)
   * broker_proxy on 127.0.0.1:8445        (TCP passthrough -> remote :8445)
   * relay_proxy  on 127.0.0.1:7777        (TCP passthrough -> remote :7777)
-  * fake.crt installed inside the WINEPREFIX only (less intrusive than the
-    host CA store, and survives SteamOS atomic updates)
+  * this machine's own TLS cert (generated locally, see local_trust.py)
+    trusted inside the WINEPREFIX only (less intrusive than the host CA
+    store, and survives SteamOS atomic updates)
   * Mod DLL is bundled and copied to <gwent>/Mods/ on every launch
     (matches Windows launcher behaviour)
 
@@ -37,6 +38,8 @@ from tkinter import ttk, filedialog, messagebox
 import urllib.request
 import urllib.error
 import zipfile
+
+import local_trust
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -172,8 +175,25 @@ LOG_FILE = os.path.join(DATA_DIR, "launcher_debug.log")
 DEFAULT_PREFIX = os.path.join(DATA_DIR, "wineprefix")
 
 # Bundled assets
-CERT_FILE = os.path.join(BUNDLE_DIR, "fake.crt")
-KEY_FILE = os.path.join(BUNDLE_DIR, "fake.key")
+# TLS: this machine's OWN cert + key, generated on first use and never shared
+# (see local_trust.py). Trusted only inside the launcher's Wine prefix.
+TLS_DIR = os.path.join(DATA_DIR, "tls")
+PREFIX_CERT_MARKER = ".gwent_beta_cert"   # fingerprint of the cert the prefix trusts
+
+
+def get_tls_pair():
+    """(cert_path, key_path) for this machine, creating them if needed."""
+    crt, key, _created = local_trust.ensure_persistent_cert(TLS_DIR, LOG_FILE)
+    return crt, key
+
+
+def prefix_trusts(prefix_dir, cert_path):
+    """True if the prefix already trusts exactly this cert."""
+    try:
+        with open(os.path.join(prefix_dir, PREFIX_CERT_MARKER)) as f:
+            return f.read().strip() == local_trust.cert_fingerprint(cert_path)
+    except OSError:
+        return False
 MOD_DLL = os.path.join(BUNDLE_DIR, "GwentBetaRestorationMod.dll")
 GALAXY_COMM_EXE = os.path.join(BUNDLE_DIR, "GalaxyCommunication.exe")
 
@@ -1087,33 +1107,53 @@ def ensure_wine_prefix(runner, prefix_dir, status_cb=None):
 
 def install_cert_into_prefix(runner, prefix_dir, status_cb=None):
     """
-    Install fake.crt into the Wine prefix's Windows Root CA store.
+    Trust this machine's own cert inside the Wine prefix's Root store (and
+    drop the legacy repo cert, whose private key was public, if present).
 
-    Uses `certutil -addstore Root` inside the prefix. This is identical
-    to what the Windows launcher does -- but scoped to the prefix only.
+    Uses `certutil` inside the prefix. Scoped to the prefix only: nothing
+    outside Wine ever trusts it.
     """
-    if not os.path.isfile(CERT_FILE):
-        log("install_cert_into_prefix: CERT_FILE missing")
+    try:
+        cert_path, _key = get_tls_pair()
+    except Exception as e:
+        log(f"install_cert_into_prefix: could not create cert: {e}")
         return False
     if status_cb:
         status_cb("Installing TLS cert into Wine prefix...")
+    # Best effort: remove the legacy cert from prefixes set up by older
+    # launchers. Harmless if Wine's certutil doesn't support -delstore.
+    for thumb in local_trust.LEGACY_THUMBPRINTS:
+        try:
+            res = run_in_prefix(runner, prefix_dir,
+                                ["certutil", "-delstore", "Root", thumb],
+                                capture=True, timeout=60)
+            log(f"certutil -delstore legacy rc={res.returncode}")
+        except Exception as e:
+            log(f"certutil -delstore legacy failed: {e}")
     # Copy the cert into the prefix's C: drive so certutil can reach it.
     drive_c = os.path.join(prefix_dir, "drive_c")
     os.makedirs(drive_c, exist_ok=True)
-    inside_cert = os.path.join(drive_c, "fake.crt")
-    shutil.copy2(CERT_FILE, inside_cert)
+    inside_cert = os.path.join(drive_c, "gwent_beta_local.crt")
+    shutil.copy2(cert_path, inside_cert)
     try:
         res = run_in_prefix(
             runner, prefix_dir,
-            ["certutil", "-addstore", "Root", "C:\\fake.crt"],
+            ["certutil", "-addstore", "Root", "C:\\gwent_beta_local.crt"],
             capture=True, timeout=60,
         )
         log(f"certutil rc={res.returncode}: {res.stdout[-200:] if res.stdout else ''} | "
             f"{res.stderr[-200:] if res.stderr else ''}")
-        return res.returncode == 0
+        ok = res.returncode == 0
     except Exception as e:
         log(f"certutil failed: {e}")
-        return False
+        ok = False
+    if ok:
+        try:
+            with open(os.path.join(prefix_dir, PREFIX_CERT_MARKER), "w") as f:
+                f.write(local_trust.cert_fingerprint(cert_path) or "")
+        except OSError:
+            pass
+    return ok
 
 
 def install_dummy_service_in_prefix(runner, prefix_dir, status_cb=None):
@@ -3160,6 +3200,13 @@ class GwentLinuxLauncher(tk.Tk):
             # inside the prefix. Idempotent -- re-create errors are ignored.
             install_dummy_service_in_prefix(self.runner, prefix_dir)
 
+            # This machine's own TLS cert. Existing prefixes still trust the
+            # old repo cert, and a cert can be renewed, so (re)install it into
+            # the prefix whenever the prefix doesn't trust this exact one yet.
+            tls_crt, tls_key = get_tls_pair()
+            if not prefix_trusts(prefix_dir, tls_crt):
+                install_cert_into_prefix(self.runner, prefix_dir)
+
             # ── HTTPS / broker / relay proxies ──────────────────────────
             if not self._proxies_started:
                 # Resolve the server name to an IP ONCE here, while normal DNS is
@@ -3172,7 +3219,7 @@ class GwentLinuxLauncher(tk.Tk):
                 self.after(0, lambda: self.launch_status.config(
                     text="Starting local HTTPS proxy...", fg=FG_DIM))
                 try:
-                    start_https_proxy_thread(CERT_FILE, KEY_FILE, proxy_target)
+                    start_https_proxy_thread(tls_crt, tls_key, proxy_target)
                     time.sleep(0.3)
                 except Exception as e:
                     self.after(0, lambda: self.launch_status.config(
@@ -3180,7 +3227,7 @@ class GwentLinuxLauncher(tk.Tk):
                     return
 
                 try:
-                    start_broker_proxy_thread(CERT_FILE, KEY_FILE, proxy_target)
+                    start_broker_proxy_thread(None, None, proxy_target)
                     time.sleep(0.1)
                 except Exception as e:
                     log(f"broker proxy failed: {e}")

@@ -28,6 +28,8 @@ import urllib.request
 import urllib.error
 import zipfile
 
+import local_trust
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -159,8 +161,7 @@ def _appdata_data_dir():
 DATA_DIR = _appdata_data_dir()
 
 CONFIG_FILE = os.path.join(DATA_DIR, "gwent_launcher.json")
-CERT_FILE = os.path.join(BUNDLE_DIR, "fake.crt")
-KEY_FILE = os.path.join(BUNDLE_DIR, "fake.key")
+# (No bundled cert/key any more: see local_trust.py.)
 GALAXY_COMM_EXE = os.path.join(BUNDLE_DIR, "GalaxyCommunication.exe")
 MOD_DLL = os.path.join(BUNDLE_DIR, "GwentBetaRestorationMod.dll")
 USERS_JSON = os.path.join(DATA_DIR, "users.json")
@@ -407,22 +408,42 @@ def restore_service_binary():
                    capture_output=True, creationflags=_SW_HIDE)
 
 
-def install_cert():
-    if not os.path.exists(CERT_FILE):
-        return
-    # Copy cert next to the exe so it persists after _MEIPASS cleanup
-    persistent_cert = os.path.join(DATA_DIR, "fake.crt")
-    if not os.path.exists(persistent_cert):
-        shutil.copy2(CERT_FILE, persistent_cert)
-    # Install via certutil (legacy method)
-    subprocess.run(["certutil", "-addstore", "root", CERT_FILE],
-                   capture_output=True, creationflags=_SW_HIDE)
-    # Also install via PowerShell Import-Certificate (more reliable for native SDK)
-    subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-         f'Import-Certificate -FilePath "{CERT_FILE}" -CertStoreLocation Cert:\\LocalMachine\\Root'],
-        capture_output=True, creationflags=_SW_HIDE
-    )
+# Legacy copy older launchers left in DATA_DIR. Deleted by the sweep below.
+LEGACY_PERSISTENT_CERT = os.path.join(DATA_DIR, "fake.crt")
+
+# Where the per-session cert/key are generated (key is deleted after loading).
+SESSION_CERT_DIR = os.path.join(DATA_DIR, "session")
+
+_session_cert = None          # cert path, generated once per launcher process
+_https_proxy_started = False  # the proxy thread holds the cert for the process lifetime
+_startup_cert_sweep_done = threading.Event()
+
+
+def remove_installed_certs():
+    """Remove every cert ANY version of this launcher put in the Root stores,
+    plus stray copies on disk. Safe to call any time; idempotent."""
+    local_trust.remove_our_certs(LOG_FILE, extra_files=(LEGACY_PERSISTENT_CERT,))
+
+
+def _startup_cert_sweep():
+    try:
+        ensure_data_dir()
+        remove_installed_certs()
+    finally:
+        _startup_cert_sweep_done.set()
+
+
+def get_session_cert():
+    """Cert the local HTTPS proxy is serving this launcher session.
+    Returns (cert_path, key_path_or_None). Generated once per process: the
+    proxy thread lives as long as the launcher, so every match in this session
+    must trust the SAME cert it loaded."""
+    global _session_cert
+    if _session_cert is None:
+        cert_path, key_path = local_trust.generate_session_cert(SESSION_CERT_DIR, LOG_FILE)
+        _session_cert = cert_path
+        return cert_path, key_path
+    return _session_cert, None
 
 
 def install_mod_dll(gwent_path):
@@ -732,6 +753,10 @@ def _emergency_dns_cleanup():
         restore_service_binary()
         enable_ipv6(_dns_adapter)
         restore_dns(_dns_adapter)
+        try:
+            local_trust.remove_our_certs(LOG_FILE)
+        except Exception:
+            pass
         _dns_modified = False
 
 
@@ -763,48 +788,86 @@ if sys.platform == "win32":
 _RUNONCE_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"
 _RUNONCE_NAME = "GwentBetaDnsRestore"
 
-# PowerShell run once at next boot (before login). Scoped to be SAFE: it only
-# touches adapters whose DNS is actually our loopback redirect (127.0.0.1) and
-# leaves any DNS the user set deliberately untouched. It resets just those
-# adapters to DHCP, strips any leftover loopback NameServer in the registry,
-# then restarts the DNS client and flushes. Depends only on built-in tooling,
-# so it works even if the launcher exe is gone. A no-console GUI process gets
-# no reliable shutdown notification, so this RunOnce is the only dependable
-# mid-game-shutdown recovery (they reboot, it heals
-# silently before login, then Windows auto-deletes the RunOnce entry).
+# Boot-time crash recovery. If the launcher dies mid-session (hard kill,
+# power cut, BSOD) none of the in-process cleanup runs, so we leave a RunOnce
+# entry that heals the PC at the next admin logon and is auto-deleted by
+# Windows afterwards.
+#
+# Microsoft caps a Run/RunOnce command line at 260 characters. The previous
+# inline -Command version was ~575 chars, so it could not be relied on. The
+# RunOnce value is now a short call to a script in ProgramData (folder is
+# locked to SYSTEM/Administrators so a standard user can't swap the script).
+#
+# The script, scoped to be SAFE:
+#   * resets only adapters whose DNS is still our 127.0.0.1 redirect
+#   * strips any leftover loopback NameServer in the registry
+#   * re-enables IPv6 only on the adapters this session disabled
+#   * removes every cert this launcher ever installed
+#   * restarts the DNS client and flushes
+_RECOVERY_DIR = local_trust.SHARED_DIR
+_RECOVERY_PS1 = os.path.join(_RECOVERY_DIR, "recover.ps1")
 _RUNONCE_IFACE_KEY = r"HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces"
-_RUNONCE_PS = (
-    "$ErrorActionPreference='SilentlyContinue';"
-    # Only reset adapters that currently have 127.0.0.1 as a DNS server.
-    "Get-DnsClientServerAddress -AddressFamily IPv4 | "
-    "Where-Object { $_.ServerAddresses -contains '127.0.0.1' } | "
-    "ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex "
-    "$_.InterfaceIndex -ResetServerAddresses };"
-    # Strip any leftover static loopback NameServer in the registry.
-    "Get-ChildItem '" + _RUNONCE_IFACE_KEY + "' | ForEach-Object { "
-    "if ((Get-ItemProperty $_.PSPath).NameServer -match '127.0.0.1') { "
-    "Set-ItemProperty $_.PSPath -Name NameServer -Value '' } };"
-    "Start-Service Dnscache; ipconfig /flushdns"
-)
 
 
-def _arm_runonce_dns_restore():
-    """Write the RunOnce boot-time DNS-restore command."""
+def _ps_quote(v):
+    return "'" + str(v).replace("'", "''") + "'"
+
+
+def _recovery_script(adapter_names):
+    if isinstance(adapter_names, str):
+        adapter_names = [adapter_names]
+    adapters = ",".join(_ps_quote(a) for a in (adapter_names or []))
+    return "\r\n".join([
+        "$ErrorActionPreference='SilentlyContinue'",
+        "Get-DnsClientServerAddress -AddressFamily IPv4 | "
+        "Where-Object { $_.ServerAddresses -contains '127.0.0.1' } | "
+        "ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex "
+        "$_.InterfaceIndex -ResetServerAddresses }",
+        "Get-ChildItem '" + _RUNONCE_IFACE_KEY + "' | ForEach-Object { "
+        "if ((Get-ItemProperty $_.PSPath).NameServer -match '127\\.0\\.0\\.1') { "
+        "Set-ItemProperty $_.PSPath -Name NameServer -Value '' } }",
+        "foreach ($a in @(" + adapters + ")) { "
+        "Set-NetAdapterBinding -Name $a -ComponentID ms_tcpip6 -Enabled $true }",
+        local_trust.ps_removal_snippet(),
+        "Start-Service Dnscache",
+        "ipconfig /flushdns | Out-Null",
+        "",
+    ])
+
+
+def _lock_recovery_dir():
+    local_trust.lock_shared_dir()
+
+
+def _arm_runonce_dns_restore(adapter_names=None):
+    """Write the recovery script and the RunOnce entry that runs it."""
     if sys.platform != "win32":
         return
     try:
         import winreg
-        cmd = ('powershell -NoProfile -WindowStyle Hidden -Command "%s"'
-               % _RUNONCE_PS)
+        os.makedirs(_RECOVERY_DIR, exist_ok=True)
+        _lock_recovery_dir()
+        with open(_RECOVERY_PS1, "w", encoding="utf-8-sig", newline="") as f:
+            f.write(_recovery_script(adapter_names))
+        _lock_recovery_dir()
+        cmd = ('powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden '
+               '-File "%s"' % _RECOVERY_PS1)
+        if len(cmd) > 260:
+            with open(LOG_FILE, "a") as f:
+                f.write(f"[runonce] WARNING command is {len(cmd)} chars (>260)\n")
         k = winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, _RUNONCE_KEY)
         winreg.SetValueEx(k, _RUNONCE_NAME, 0, winreg.REG_SZ, cmd)
         winreg.CloseKey(k)
-    except Exception:
-        pass
+    except Exception as e:
+        try:
+            with open(LOG_FILE, "a") as f:
+                f.write(f"[runonce] arm failed: {e}\n")
+        except Exception:
+            pass
 
 
 def _disarm_runonce_dns_restore():
-    """Delete the RunOnce entry after a clean restore so it never fires."""
+    """Delete the RunOnce entry (and script) after a clean restore."""
     if sys.platform != "win32":
         return
     try:
@@ -818,6 +881,10 @@ def _disarm_runonce_dns_restore():
         winreg.CloseKey(k)
     except Exception:
         pass
+    try:
+        os.remove(_RECOVERY_PS1)
+    except OSError:
+        pass
 
 
 def mark_dns_modified(adapter_name):
@@ -825,7 +892,7 @@ def mark_dns_modified(adapter_name):
     global _dns_modified, _dns_adapter
     _dns_modified = True
     _dns_adapter = adapter_name
-    _arm_runonce_dns_restore()
+    _arm_runonce_dns_restore(adapter_name)
 
 
 def mark_dns_restored():
@@ -913,8 +980,9 @@ def start_dns_proxy_thread(server_ip, upstream_dns):
         raise
 
 
-def start_https_proxy_thread(cert_file, key_file, remote_server):
-    """Run the local HTTPS reverse proxy in a daemon thread."""
+def start_https_proxy_thread(cert_file, key_file, remote_server, on_ready=None):
+    """Run the local HTTPS reverse proxy in a daemon thread. The key file is
+    deleted as soon as the proxy has loaded it."""
     log_path = LOG_FILE
     try:
         import importlib.util
@@ -924,7 +992,9 @@ def start_https_proxy_thread(cert_file, key_file, remote_server):
 
         def _run_https():
             try:
-                proxy_mod.run_https_proxy(cert_file, key_file, remote_server, 443)
+                proxy_mod.run_https_proxy(cert_file, key_file, remote_server, 443,
+                                          delete_key_after_load=True,
+                                          on_ready=on_ready)
             except Exception as e:
                 import traceback
                 with open(log_path, "a") as f:
@@ -1485,7 +1555,8 @@ class GwentLauncher(tk.Tk):
             self.after(0, self.set_status, "Configuring system components...")
             create_users_json(user_id, username)
             install_dummy_service()
-            install_cert()
+            # (No cert install here any more: trust is added per game session
+            # in run_game() and removed again in cleanup.)
             clear_galaxy_cache()
 
             # Step 6: Save config
@@ -1717,6 +1788,7 @@ class GwentLauncher(tk.Tk):
 
     def run_game(self):
         """Launch the game with all services, wait for exit, cleanup."""
+        global _https_proxy_started
         gwent_path = self.cfg.get("gwent_path", "")
         gwent_exe = os.path.join(gwent_path, "Gwent.exe")
         server_ip = self.cfg.get("server_ip", SERVER_IP)
@@ -1755,7 +1827,15 @@ class GwentLauncher(tk.Tk):
                 # Start local HTTPS reverse proxy (solves Galaxy SDK TLS issue)
                 self.after(0, lambda: self.launch_status.config(text="Starting local proxy...", fg=FG_DIM))
                 try:
-                    start_https_proxy_thread(CERT_FILE, KEY_FILE, proxy_target)
+                    if not _https_proxy_started:
+                        cert_path, key_path = get_session_cert()
+                        ready = threading.Event()
+                        start_https_proxy_thread(cert_path, key_path, proxy_target,
+                                                 on_ready=lambda ok: ready.set())
+                        # Wait until the key is loaded into memory (and deleted
+                        # from disk) before going on.
+                        ready.wait(timeout=10)
+                        _https_proxy_started = True
                     time.sleep(0.3)
                 except Exception as e:
                     self.after(0, lambda: self.launch_status.config(
@@ -1763,7 +1843,7 @@ class GwentLauncher(tk.Tk):
 
                 # Start broker proxy (forwards WebSocket connections to remote server)
                 try:
-                    start_broker_proxy_thread(CERT_FILE, KEY_FILE, proxy_target)
+                    start_broker_proxy_thread(None, None, proxy_target)
                     time.sleep(0.1)
                 except Exception as e:
                     self.after(0, lambda: self.launch_status.config(
@@ -1809,6 +1889,24 @@ class GwentLauncher(tk.Tk):
 
             # Disable IPv6 to prevent DNS leaking to real GOG servers
             disable_ipv6(self.adapter_name)
+
+            # Trust our local cert ONLY for this session. Removed again in
+            # _do_cleanup() and by the boot-time recovery script on a crash.
+            # Host mode: the game talks straight to this PC's server stack,
+            # which serves GwentServerHost's own per-host cert, so trust that.
+            _startup_cert_sweep_done.wait(timeout=30)
+            if host_mode:
+                # Published by GwentServerHost (public half only).
+                trust_path = local_trust.HOST_CERT_PUBLISHED
+                if not os.path.isfile(trust_path):
+                    self.after(0, lambda: self.launch_status.config(
+                        text="Host cert not found: start (or update) GwentServerHost first",
+                        fg=ERROR_FG))
+            else:
+                trust_path = _session_cert
+            if trust_path and not local_trust.trust_cert(trust_path, LOG_FILE):
+                self.after(0, lambda: self.launch_status.config(
+                    text="Warning: could not trust local certificate", fg=ERROR_FG))
 
             # Swap GalaxyCommunication service binary (backs up GOG's if present)
             # Must happen FIRST - GOG's real service holds port 9977
@@ -1890,6 +1988,10 @@ class GwentLauncher(tk.Tk):
             restore_dns(self.adapter_name)
         except Exception:
             pass
+        try:
+            remove_installed_certs()
+        except Exception:
+            pass
         mark_dns_restored()
         self._cleaned_up = True
 
@@ -1918,6 +2020,11 @@ def main():
     # Launcher (DATA_DIR), so
     # there is no separate install-location step. GwentLauncher shows the setup
     # screen on first run and the main screen once an account is configured.
+
+    # Remove certs left by any previous launcher version (including the legacy
+    # one whose private key was public). run_game() waits for this to finish
+    # so it can never race with trusting this session's cert.
+    threading.Thread(target=_startup_cert_sweep, daemon=True).start()
 
     app = GwentLauncher()
     app.mainloop()

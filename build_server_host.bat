@@ -11,6 +11,7 @@ echo.
 
 REM --- Verify required pieces exist ---
 set MISSING=0
+if not exist "local_trust.py"    (echo ERROR: local_trust.py not found & set MISSING=1)
 if not exist "deploy\server.py"   (echo ERROR: deploy\server.py not found & set MISSING=1)
 if not exist "deploy\broker.py"   (echo ERROR: deploy\broker.py not found & set MISSING=1)
 if not exist "deploy\relay.py"    (echo ERROR: deploy\relay.py not found & set MISSING=1)
@@ -33,6 +34,14 @@ python -c "import websockets" 2>NUL
 if errorlevel 1 (
     echo ERROR: the "websockets" package is not installed in this Python.
     echo        Install it first:  pip install websockets
+    pause
+    exit /b 1
+)
+
+python -c "import cryptography" 2>NUL
+if errorlevel 1 (
+    echo ERROR: the "cryptography" package is not installed in this Python.
+    echo        Install it first:  pip install cryptography
     pause
     exit /b 1
 )

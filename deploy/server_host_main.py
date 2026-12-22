@@ -21,6 +21,7 @@ Run `setup_local_server.py` first to produce local_server.cfg.json.
 
 import os
 import sys
+import ctypes
 import json
 import time
 import runpy
@@ -30,6 +31,12 @@ FROZEN = getattr(sys, "frozen", False)
 HERE = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
 # When frozen, data files are unpacked to sys._MEIPASS.
 BUNDLE = getattr(sys, "_MEIPASS", HERE)
+
+# local_trust.py lives at the repo root (one level up when run from source).
+for _d in (BUNDLE, os.path.abspath(os.path.join(HERE, ".."))):
+    if _d not in sys.path:
+        sys.path.append(_d)
+import local_trust  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -105,13 +112,14 @@ def find_host_conf():
     return None
 
 
-def materialize_nginx_conf(src_conf, prefix, data_dir):
+def materialize_nginx_conf(src_conf, prefix, data_dir, cert_dir):
     """Rewrite the host nginx conf with ABSOLUTE paths and return the new path.
 
     nginx on Windows does not reliably resolve relative ssl_certificate / root /
     temp paths against the -p prefix (it uses the prefix compiled into nginx.exe).
-    So we bake absolute paths in: cert + logs + temp under the bundled Nginx
-    prefix, and the static html roots under the per-run data dir's static folder.
+    So we bake absolute paths in: logs + temp under the bundled Nginx prefix,
+    this host's own cert from cert_dir, and the static html roots under the
+    per-run data dir's static folder.
     """
     def abs(*parts):
         # Double-quote: Windows paths contain spaces, and an unquoted path makes
@@ -127,8 +135,8 @@ def materialize_nginx_conf(src_conf, prefix, data_dir):
     os.makedirs(os.path.join(nginx_dir, "temp"), exist_ok=True)
 
     repl = {
-        "conf/fake.crt": abs(nginx_dir, "conf", "fake.crt"),
-        "conf/fake.key": abs(nginx_dir, "conf", "fake.key"),
+        "conf/fake.crt": abs(cert_dir, "fake.crt"),
+        "conf/fake.key": abs(cert_dir, "fake.key"),
         "error_log  logs/error.log": "error_log  " + abs(nginx_dir, "logs", "error.log"),
         "pid        logs/nginx.pid": "pid        " + abs(nginx_dir, "logs", "nginx.pid"),
         "access_log             logs/access.log":
@@ -155,13 +163,13 @@ def open_firewall():
     """Add inbound Windows Firewall rules so friends on the LAN can connect.
 
     The server binds 0.0.0.0, but fresh Windows blocks inbound on these ports,
-    which a remote client sees as 'connection refused'. The host exe runs
-    elevated (uac_admin), so we can add the rules. Idempotent: delete then add.
+    which a remote client sees as 'connection refused'. Idempotent: delete then add.
     Best-effort; failures are logged, not fatal (host-only play still works).
     """
     if os.name != "nt":
         return
     ports = [("GwentBeta 443 (HTTPS)", 443),
+             ("GwentBeta 8448 (direct)", 8448),
              ("GwentBeta 7777 (relay)", 7777),
              ("GwentBeta 8445 (broker)", 8445),
              ("GwentBeta 8447 (invites)", 8447)]
@@ -193,16 +201,27 @@ def orchestrate(stop_event=None):
     env["GWENT_DATA_DIR"] = cfg.get("GWENT_DATA_DIR", os.path.join(HERE, "data"))
     env["GWENT_USE_SQLITE"] = cfg.get("GWENT_USE_SQLITE", "1")
     env["GWENT_SERVER_IP"] = cfg.get("GWENT_SERVER_IP", "127.0.0.1")
-    # Point server.py at the bundled cert explicitly (frozen cwd is unreliable).
-    _certdir = os.path.join(BUNDLE, "Nginx", "conf")
-    if os.path.isfile(os.path.join(_certdir, "fake.crt")):
-        env["GWENT_CERT_DIR"] = _certdir
+    # This host's OWN TLS cert: generated on first run, reused afterwards,
+    # never shipped or shared. nginx and server.py both serve it, for players
+    # whose launcher still uses local proxies. Nothing has to trust it.
+    cert_dir = os.path.join(env["GWENT_DATA_DIR"], "certs")
+    try:
+        crt, _key, created = local_trust.ensure_persistent_cert(cert_dir)
+    except Exception as e:
+        print(f"[host] ERROR: could not create TLS certificate: {e}")
+        raise
+    print(f"[host] TLS cert  : {crt} ({'new' if created else 'existing'})")
+    env["GWENT_CERT_DIR"] = cert_dir
 
     print(f"[host] data dir  : {env['GWENT_DATA_DIR']}")
     print(f"[host] server IP : {env['GWENT_SERVER_IP']}")
 
-    # Open the LAN firewall so friends can reach this host.
-    open_firewall()
+    # Open the LAN firewall so friends can reach this host. Needs administrator
+    # rights; without them the host still works for playing on this PC.
+    if os.name == "nt" and ctypes.windll.shell32.IsUserAnAdmin():
+        open_firewall()
+    else:
+        print("[host] firewall unchanged: run once as administrator to let friends connect.")
 
     procs, nginx_proc, nginx_path = [], None, None
     try:
@@ -216,7 +235,7 @@ def orchestrate(stop_event=None):
         if nginx_path and conf:
             prefix = os.path.dirname(nginx_path)
             try:
-                conf = materialize_nginx_conf(conf, prefix, env["GWENT_DATA_DIR"])
+                conf = materialize_nginx_conf(conf, prefix, env["GWENT_DATA_DIR"], cert_dir)
                 print(f"[host] resolved nginx conf -> {conf}")
             except Exception as e:
                 print(f"[host] WARN: could not materialize nginx conf: {e}")

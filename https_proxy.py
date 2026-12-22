@@ -15,6 +15,7 @@ Also handles the WebSocket upgrade for the broker connection on port 8445.
 import http.client
 import http.server
 import json
+import os
 import socket
 import ssl
 import threading
@@ -310,8 +311,15 @@ def run_relay_proxy(remote_server, remote_port=7777, listen_port=7777):
             pass
 
 
-def run_https_proxy(cert_file, key_file, remote_server, listen_port=443):
-    """Start the local HTTPS reverse proxy."""
+def run_https_proxy(cert_file, key_file, remote_server, listen_port=443,
+                    delete_key_after_load=False, on_ready=None):
+    """Start the local HTTPS reverse proxy.
+
+    delete_key_after_load: remove key_file from disk as soon as it is loaded
+        into memory (used for the launcher's per-session key, so it never
+        lingers on disk). Deleted even if loading fails.
+    on_ready: optional callable(ok: bool) invoked once TLS setup finished,
+        so the caller knows the key is loaded (and gone) before going on."""
     global CERT_FILE, KEY_FILE, REMOTE_SERVER, LISTEN_PORT
     CERT_FILE = cert_file
     KEY_FILE = key_file
@@ -321,9 +329,23 @@ def run_https_proxy(cert_file, key_file, remote_server, listen_port=443):
     server = ThreadedHTTPServer(("127.0.0.1", listen_port), ReverseProxyHandler)
 
     # Wrap with TLS using our self-signed cert
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(cert_file, key_file)
-    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    ok = False
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert_file, key_file)
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        ok = True
+    finally:
+        if delete_key_after_load:
+            try:
+                os.remove(key_file)
+            except OSError:
+                pass
+        if on_ready:
+            try:
+                on_ready(ok)
+            except Exception:
+                pass
 
     server.serve_forever()
     return server

@@ -9,7 +9,8 @@
 # Requirements:
 #   * Python 3.9+
 #   * PyInstaller   (pip install --user pyinstaller)
-#   * The bundled assets in this repo (fake.crt/key, mod DLL, settings/)
+#   * The bundled assets in this repo (mod DLL, settings/, dxvk/)
+#   * python3 -m pip install --user cryptography
 
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -23,8 +24,7 @@ required=(
     "commservice.py"
     "dns_proxy.py"
     "https_proxy.py"
-    "Nginx/conf/fake.crt"
-    "Nginx/conf/fake.key"
+    "local_trust.py"
     "GwentBetaRestorationMod/GwentBetaRestorationMod.dll"
     "comet-main/dummy-service/GalaxyCommunication.exe"
     "settings/config.json"
@@ -40,6 +40,13 @@ for f in "${required[@]}"; do
         exit 1
     fi
 done
+
+# The launcher generates this machine's own TLS cert at runtime (no key is
+# bundled), which needs the `cryptography` package in the build Python.
+if ! python3 -c "import cryptography" 2>/dev/null; then
+    echo "ERROR: python package 'cryptography' missing. Run: pip install --user cryptography" >&2
+    exit 1
+fi
 
 # ── DLL freshness check ────────────────────────────────
 DLL="GwentBetaRestorationMod/GwentBetaRestorationMod.dll"
@@ -69,8 +76,6 @@ PI_FLAGS=(
     --add-data "commservice.py:."
     --add-data "dns_proxy.py:."
     --add-data "https_proxy.py:."
-    --add-data "Nginx/conf/fake.crt:."
-    --add-data "Nginx/conf/fake.key:."
     --add-data "$DLL:."
     --add-data "dxvk/x64/d3d11.dll:dxvk/x64"
     --add-data "dxvk/x64/dxgi.dll:dxvk/x64"
@@ -80,6 +85,7 @@ PI_FLAGS=(
     --add-data "settings/config.json:settings"
     --add-data "settings/Launch.cfg:settings"
     --add-data "server_host.txt:."
+    --hidden-import local_trust
     --hidden-import socketserver
     --hidden-import http.server
     --hidden-import http.client
