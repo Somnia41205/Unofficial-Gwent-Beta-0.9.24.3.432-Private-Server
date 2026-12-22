@@ -22,9 +22,9 @@ finds the game, and starts it. You just pick a name, put in the server ip, and p
 
 ### Windows
 
-1. **Right-click `GwentBetaLauncher.exe` → Run as administrator.**
-   (It needs admin once to set up the connection and a small background
-   service. Windows may also prompt to install a Visual C++ component — let it.)
+1. **Open `GwentBetaLauncher.exe`.** It doesn't need to run as administrator.
+   Windows asks for permission once if the launcher has to add files to a
+   protected game folder, or to remove what an older launcher left behind.
 2. **Game folder:** Click **Browse** and point it at the folder containing `Gwent.exe`.
 3. **Create an account:** on the **Create account** tab, type the username you
    want to play as. (Leave "Start with full collection…" checked unless you'd
@@ -69,9 +69,8 @@ Create, or select a deck, maybe change your avatar and border, click start match
 
 ## If something goes wrong
 
-**"Run as administrator" / it won't set things up (Windows).**
-Close it and start it again with right-click → **Run as administrator**. The
-first-time setup can't work without it.
+**"Setup needs your permission once" (Windows).**
+Press the button again and choose **Yes** when Windows asks.
 
 **The game won't connect / you get signed out.**
 Close the game and run the launcher again - it reinstalls the connection setup

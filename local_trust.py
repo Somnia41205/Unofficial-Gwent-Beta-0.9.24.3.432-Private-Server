@@ -51,6 +51,9 @@ SHARED_DIR = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"),
                           "GwentBetaRestoration")
 HOST_CERT_PUBLISHED = os.path.join(SHARED_DIR, "host.crt")
 
+# Names of every certificate a launcher version has installed.
+INSTALLED_NAMES = ("*.gog.com", "seawolf-config.gog.com")
+
 # PowerShell regex for the subject match. '*' and '.' escaped for -match.
 # Certs from before June 2026 were named seawolf-config.gog.com.
 _PS_SUBJECT_RE = r"CN=(\*|seawolf-config)\.gog\.com"

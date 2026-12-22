@@ -1,12 +1,23 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 
+import os
+
+datas = [
+    ('GwentBetaRestorationMod\\GwentBetaRestorationMod.dll', '.'),
+    ('settings', 'settings'),
+    ('server_host.txt', '.'),
+]
+# Only builds with this key accept updates (see sign_release.py).
+if os.path.isfile('update_key.pub'):
+    datas.append(('update_key.pub', '.'))
+
 a = Analysis(
     ['launcher.py'],
     pathex=[],
     binaries=[],
-    datas=[('commservice.py', '.'), ('dns_proxy.py', '.'), ('https_proxy.py', '.'), ('comet-main\\dummy-service\\GalaxyCommunication.exe', '.'), ('GwentBetaRestorationMod\\GwentBetaRestorationMod.dll', '.'), ('settings', 'settings'), ('server_host.txt', '.')],
-    hiddenimports=['local_trust', 'socketserver', 'http.server', 'http.client'],
+    datas=datas,
+    hiddenimports=[],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -35,5 +46,4 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    uac_admin=True,
 )

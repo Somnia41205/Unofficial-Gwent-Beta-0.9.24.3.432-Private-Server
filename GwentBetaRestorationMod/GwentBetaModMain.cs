@@ -52,6 +52,7 @@ namespace GwentBetaRestorationMod
 
             // --- SSL cert bypass (eliminates Fiddler) ---
             Patch_GOGCertificateValidator.Apply(_harmony);
+            Network.DirectConnect.Apply(_harmony);
 
             _harmony.PatchAll(typeof(GwentBetaModMain).Assembly);
             LoggerInstance.Msg("All Harmony patches applied (except deferred ones).");
@@ -1766,7 +1767,7 @@ namespace GwentBetaRestorationMod
             try
             {
                 ulong myId = GetMyId();
-                string url = "http://127.0.0.1:8447/internal/game_invitations/" + opponentId;
+                string url = "http://" + Network.DirectConnect.ServerHost + ":8447/internal/game_invitations/" + opponentId;
                 string bodyStr = "{\"sender_id\":\"" + myId + "\",\"connection_string\":\"" + lobbyId + "\"}";
                 var req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = "POST";
@@ -1839,7 +1840,7 @@ namespace GwentBetaRestorationMod
                 {
                     try
                     {
-                        string url = "http://127.0.0.1:8447/internal/game_invitations/pending/" + myId;
+                        string url = "http://" + Network.DirectConnect.ServerHost + ":8447/internal/game_invitations/pending/" + myId;
                         var req = (HttpWebRequest)WebRequest.Create(url);
                         req.Method = "GET";
                         req.ProtocolVersion = System.Net.HttpVersion.Version10;
