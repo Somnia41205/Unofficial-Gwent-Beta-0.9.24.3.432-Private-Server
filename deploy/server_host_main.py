@@ -146,7 +146,6 @@ def materialize_nginx_conf(src_conf, prefix, data_dir, cert_dir):
         "temp/fastcgi_temp": abs(nginx_dir, "temp", "fastcgi_temp"),
         "temp/uwsgi_temp": abs(nginx_dir, "temp", "uwsgi_temp"),
         "temp/scgi_temp": abs(nginx_dir, "temp", "scgi_temp"),
-        "root html/shop": "root " + abs(static_dir, "shop"),
         "alias html/card_definitions/prices": "alias " + abs(static_dir, "card_definitions", "prices"),
         "root html": "root " + abs(static_dir),
     }

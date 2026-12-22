@@ -47,7 +47,7 @@ way to play and needs no extra setup.
 
 ### Hosting over the internet
 If you want friends on other networks to connect to a server on your own PC,
-you'll need to **forward ports** on your router: forward TCP **443, 7777, 8445,
+you'll need to **forward ports** on your router: forward TCP **443, 7777, 8445, 8448,
 and 8447** to the host PC's local IP, then share your public IP. Note this
 depends on your router and ISP (some ISPs use CGNAT, where port-forwarding isn't
 possible). Same-network play above avoids all of this.

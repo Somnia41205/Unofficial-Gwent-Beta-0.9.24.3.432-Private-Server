@@ -19,6 +19,8 @@ real matches against other people.
 - **Play online against other people** on the server through casual
   matchmaking — the main event.
 - **Buy and open kegs** to expand your collection.
+- **Buy meteorite powder** with ore.
+- **See who is online** in the launcher, and hide yourself if you like.
 - **Craft cards** with scraps.
 - **Transmute cards** (upgrade to premium/animated).
 - **Mill cards** you don't want for scraps.
@@ -29,6 +31,5 @@ real matches against other people.
 
 - **Ranked play** — ranked matchmaking, leaderboards, and seasons.
 - **Arena mode.**
-- **Buying meteorite powder.**
 - **Trinket unlocking** — all trinkets are available from the start rather than
   being unlocked.

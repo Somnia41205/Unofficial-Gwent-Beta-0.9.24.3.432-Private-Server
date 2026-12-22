@@ -93,6 +93,7 @@ _mm_tickets = {}   # { ticket_id: {id, game_version, type, platform, phase, lobb
 _mm_lobbies = {}   # { lobby_id: {id, endpoint, state, users:[{id,access_key,ip},...]} }
 _paired_modes = {}  # { account_id: (ticket type, unix time paired) }
 _mm_next_id = 1
+MM_TICKET_TIMEOUT = 10  # a client polls its ticket every 2 s; without polls it is gone
 _mm_lock = __import__("threading").Lock()
 
 _friends = {}  # { user_id: { friend_id: status } }  status: 1=pending_sent, 2=friends, 3=pending_received
@@ -820,6 +821,36 @@ def _extract_uid_from_jwt(auth_header):
     return 0
 
 
+def waiting_tickets():
+    """Tickets of clients that are searching right now, longest waiting first."""
+    now = time.time()
+    return [t for t in _mm_tickets.values()
+            if t["phase"] == 0 and now - t["last_poll"] < MM_TICKET_TIMEOUT]
+
+
+def online_players():
+    """Who is in the game right now, for the launcher: [{"name", "status"}].
+    No user IDs, because they work as passwords. status is "menus", "playing",
+    or "searching:<queue>"."""
+    now = time.time()
+    with _mm_lock:
+        searching = {t["account_id"]: t["type"] for t in waiting_tickets()}
+    players = []
+    for uid, seen in list(_last_seen.items()):
+        if now - seen >= PRESENCE_ONLINE_WINDOW:
+            continue
+        user = _db.get_user_by_id(uid) if USE_SQLITE else None
+        if user is None or load_data(uid).get("hide_online"):
+            continue
+        if uid in searching:
+            status = "searching:" + searching[uid]
+        else:
+            metadata = _presence.get(uid, {}).get("data", {}).get("metadata", "")
+            status = "playing" if '"Game"' in metadata else "menus"
+        players.append({"name": user["username"], "status": status})
+    return sorted(players, key=lambda p: p["name"].lower())
+
+
 def find_user_by_login(username, user_id):
     """The account with this username, if user_id is right. The user ID acts as
     a low-security shared secret, so opponents (who can see your username
@@ -1256,6 +1287,11 @@ class GwentHandler(BaseHTTPRequestHandler):
         # NOTE: More specific routes must come before less specific ones.
         # e.g. /cards/public before /cards, /public (host-aware) before generic /public
 
+        # ---- Who is online (launcher) ----
+        if path == "/online":
+            self.send_json({"players": online_players()})
+            return
+
         # ---- GOG Auth API (auth.gog.com) ----
         # GET /token — returns fake OAuth token; extracts user_id from the
         # incoming refresh_token (format: "privateserver_{user_id}"), or checks
@@ -1655,6 +1691,8 @@ class GwentHandler(BaseHTTPRequestHandler):
             ticket_id = int(path.split("/")[-1])
             with _mm_lock:
                 ticket = _mm_tickets.get(ticket_id)
+                if ticket:
+                    ticket["last_poll"] = time.time()
                 lobby = _mm_lobbies.get(ticket["lobby_id"]) if ticket and ticket["lobby_id"] else None
             if ticket is None:
                 self.send_response(404)
@@ -2024,6 +2062,20 @@ class GwentHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(e)}, status=500)
             return
 
+        # ---- Show or hide a player in /online ----
+        if path == "/online/visibility":
+            body = json.loads(raw_body) if raw_body else {}
+            user = find_user_by_login(str(body.get("username", "")), body.get("id"))
+            if user is None:
+                self.send_json({"error": "Username and user ID do not match"}, status=404)
+                return
+            with _request_lock(user["id"]):
+                data = load_data(user["id"])
+                data["hide_online"] = not body.get("visible", True)
+                save_data(data, user["id"])
+            self.send_json({"visible": not data["hide_online"]})
+            return
+
         # ---- Username change ----
         if path == "/change_username":
             try:
@@ -2342,12 +2394,16 @@ class GwentHandler(BaseHTTPRequestHandler):
                     "lobby_id": None,
                     "user_id": ticket_id,  # unique per-ticket user identifier
                     "account_id": _extract_uid_from_jwt(auth),
+                    "last_poll": time.time(),
                 }
                 _mm_tickets[ticket_id] = ticket
 
-                # Try to pair with an existing waiting ticket
-                waiting = [t for t in _mm_tickets.values()
-                           if t["id"] != ticket_id and t["phase"] == 0]
+                # Pair with someone waiting in the same queue on the same game
+                # version, but not with a client that has gone away.
+                waiting = [t for t in waiting_tickets()
+                           if t["id"] != ticket_id
+                           and t["type"] == ticket["type"]
+                           and t["game_version"] == ticket["game_version"]]
                 if waiting:
                     other = waiting[0]
                     for t in (ticket, other):
@@ -3042,7 +3098,6 @@ KEG_ITEM_DEFINITION = {
                    "chooseable_restrictions": {"rarity": 2, "premium": False}},
 }
 STATIC_FILES = [
-    (r"^seawolf-shop\.gog\.com/platforms/GOG/products$", "shop/platforms/GOG/products"),
     (r"^seawolf-(config|deck|inventory)\.gog\.com/card_definitions/prices$", "card_definitions/prices"),
     (r"^seawolf-config\.gog\.com/(game/[\w.-]+(?:/[\w.-]+)*)$", None),
 ]

@@ -7,7 +7,7 @@
 #   — or —
 #   sudo bash setup_server.sh
 #
-# Prerequisites: Oracle Cloud instance with ports 443, 7777, 8445, 8447 open
+# Prerequisites: Oracle Cloud instance with ports 443, 7777, 8445, 8447, 8448 open
 # in the VCN security list (see SERVER_SETUP.md).
 
 set -euo pipefail
@@ -68,7 +68,7 @@ fi
 echo "[4/7] Configuring firewall..."
 # Oracle Cloud Ubuntu images have iptables rules that block non-SSH by default.
 # We need to open ports BEFORE the REJECT rule.
-for PORT in 443 7777 8445 8447; do
+for PORT in 443 7777 8445 8447 8448; do
     if ! iptables -C INPUT -p tcp --dport ${PORT} -j ACCEPT 2>/dev/null; then
         iptables -I INPUT 1 -p tcp --dport ${PORT} -j ACCEPT
         echo "  Opened port ${PORT}"
@@ -232,5 +232,5 @@ echo "  4. Check status:"
 echo "     sudo systemctl status gwent-server gwent-broker gwent-relay"
 echo ""
 echo "  Public IP: ${PUBLIC_IP}"
-echo "  Ports needed in VCN security list: 443, 7777, 8445, 8447"
+echo "  Ports needed in VCN security list: 443, 7777, 8445, 8447, 8448"
 echo "============================================="

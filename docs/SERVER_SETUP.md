@@ -34,12 +34,12 @@ Any Ubuntu 22.04+ machine or even just your own pc or laptop with a public IP an
 front of an Oracle VM:
 
 - **Oracle VCN Security List** (Networking → your VCN → subnet → Security
-  Lists → Default): add Ingress rules for TCP **443**, **7777**, **8445**,
+  Lists → Default): add Ingress rules for TCP **443**, **7777**, **8445**, **8448**,
   and **8447** from `0.0.0.0/0`.
 - **The VM's own firewall (iptables):** the setup script in step 2 opens these
   for you.
 
-(On a non-Oracle VPS, just make sure 443, 7777, 8445, and 8447 are reachable.)
+(On a non-Oracle VPS, just make sure 443, 7777, 8445, 8447 and 8448 are reachable.)
 
 ---
 
@@ -183,6 +183,7 @@ the launcher, which reinstalls the certificate and redirect.
 | 7777 | Yes | Live match relay |
 | 8445 | Yes | Push-notification broker |
 | 8447 | Yes | Friend / game-invite listener |
+| 8448 | Yes | Game and launcher requests (plain HTTP); 443 is only for old launchers |
 | 8443, 8444, 8446 | No (localhost) | Internal — leave closed |
 
 ---

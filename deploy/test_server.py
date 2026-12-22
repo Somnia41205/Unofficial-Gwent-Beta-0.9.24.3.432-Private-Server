@@ -216,6 +216,49 @@ class Matches(Base):
         self.assertEqual((d["experience"], d["inventory"], self.amount(1)), (375, {"1": 10}, 0))
 
 
+class Queues(Base):
+    def setUp(self):
+        super().setUp()
+        server._mm_tickets.clear()
+        server._last_seen.clear()
+
+    def search(self, uid, type_="quick", version="0.9.24"):
+        return call(GAME + "/tickets", {"type": type_, "game_version": version}, uid=uid)[1]
+
+    def test_only_equal_queues_and_versions_meet(self):
+        self.search(self.uid)
+        self.assertIsNone(self.search(self.uid + 1, "ranked")["lobby_id"])
+        self.assertIsNone(self.search(self.uid + 1, version="0.9.24-mod")["lobby_id"])
+        self.assertIsNotNone(self.search(self.uid + 1)["lobby_id"])
+
+    def test_nobody_meets_a_client_that_has_gone(self):
+        gone = self.search(self.uid)
+        server._mm_tickets[gone["id"]]["last_poll"] -= 60
+        here = self.search(self.uid + 1)
+        self.assertIsNone(here["lobby_id"])
+        call(f"{GAME}/tickets/{here['id']}")
+        self.assertIsNotNone(self.search(self.uid)["lobby_id"])
+
+    def test_online_list(self):
+        online = lambda: {p["name"]: p["status"] for p in call(DIRECT + "/online")[1]["players"]}
+        a, b = f"p{self.uid}", f"p{self.uid + 1}"
+        self.assertEqual(online(), {})
+        for u in (self.uid, self.uid + 1):
+            call(f"{PUBLIC}/internal/game_invitations/pending/{u}")   # what the mod polls
+        call(f"{DIRECT}/users/{self.uid}/status", {"data": {"metadata": '{"status":"Menus"}'}})
+        self.search(self.uid + 1, "ranked")
+        self.assertEqual(online(), {a: "menus", b: "searching:ranked"})
+        call(f"{DIRECT}/users/{self.uid}/status", {"data": {"metadata": '{"status":"Game"}'}})
+        self.assertEqual(online()[a], "playing")
+        hide = lambda uid, v: call(DIRECT + "/online/visibility", {"username": a, "id": uid, "visible": v})[0]
+        self.assertEqual((hide(self.uid + 1, False), hide(self.uid, False)), (404, 200))
+        self.assertEqual(list(online()), [b])
+        hide(self.uid, True)
+        server._last_seen[self.uid + 1] -= 60
+        self.assertEqual(list(online()), [a])
+        self.assertNotIn(str(self.uid), str(call(DIRECT + "/online")[1]["players"][0]["status"]))
+
+
 class Challenges(Base):
     def test_reward_once_progress_always(self):
         url = f"{GAME}/users/{self.uid}/accomplishments"
@@ -276,7 +319,8 @@ class Direct(Base):
         get = lambda p: call(f"{DIRECT}/host/seawolf-{p}")
         self.assertIn("configs", get(f"config.gog.com/game/{version}/config.json?_version=14")[1])
         self.assertEqual(get(f"config.gog.com/game/{version}/news/1/GOG/news.initial.en-us")[0], 200)
-        self.assertEqual(get("shop.gog.com/platforms/GOG/products")[1]["items"][0]["id"], str(KEG))
+        self.assertEqual([p["id"] for p in get("shop.gog.com/platforms/GOG/products")[1]["items"]],
+                         [str(KEG), str(POWDER)])
         self.assertIn("base_prices", get("deck.gog.com/card_definitions/prices")[1])
         self.assertEqual(get("inventory.gog.com/item_definitions")[1]["items"][0]["id"], 1)
         self.assertEqual(get("config.gog.com/game/../../server.py")[0], 404)
