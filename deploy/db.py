@@ -74,6 +74,19 @@ def init_db():
             status      INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY (user_id, friend_id)
         );
+
+        -- One row per player and finished match. source: 'relay' (played online)
+        -- or 'client' (reported by the player's own game, e.g. against an AI).
+        CREATE TABLE IF NOT EXISTS matches (
+            game_id     INTEGER NOT NULL,
+            user_id     INTEGER NOT NULL,
+            mode        TEXT NOT NULL,
+            source      TEXT NOT NULL,
+            won         INTEGER NOT NULL,
+            rounds_won  INTEGER NOT NULL,
+            date        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (game_id, user_id)
+        );
     """)
     conn.commit()
 
@@ -202,6 +215,27 @@ def save_data(data, user_id=None):
     blob = json.dumps(data)
     conn.execute("UPDATE users SET data=? WHERE id=?", (blob, int(user_id)))
     conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Finished matches
+# ---------------------------------------------------------------------------
+
+def record_match(game_id, user_id, mode, source, won, rounds_won):
+    """Store a player's result. Returns False if it was already stored.
+
+    Does NOT commit: the save_data() that pays the match commits both, so a
+    crash in between can neither lose the reward nor pay it twice."""
+    conn = _get_conn()
+    cur = conn.execute(
+        """INSERT OR IGNORE INTO matches (game_id, user_id, mode, source, won, rounds_won)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (int(game_id), int(user_id), mode, source, int(won), int(rounds_won))
+    )
+    if cur.rowcount == 0:
+        conn.rollback()   # nothing to save, so end the transaction here
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------

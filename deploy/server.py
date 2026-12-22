@@ -1,3 +1,5 @@
+import functools
+import itertools
 import json
 import os
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -50,6 +52,26 @@ def _get_user_lock(user_id):
                 _user_data_locks[uid] = __import__("threading").Lock()
     return _user_data_locks[uid]
 
+_request_locks = {}  # { user_id_str: RLock }
+
+def _request_lock(user_id):
+    """Lock held for a whole request that touches this player's data. Requests
+    load the full record, change it and save it back, so two at once (e.g. a
+    match ending while the client refreshes its currencies) would lose one."""
+    with _locks_lock:
+        return _request_locks.setdefault(str(user_id), __import__("threading").RLock())
+
+def _one_at_a_time_per_user(method):
+    """Decorator for do_GET/POST/PUT/DELETE: serialise requests by /users/{id}."""
+    @functools.wraps(method)
+    def wrapper(self):
+        uid = _extract_user_id(self.path.split("?")[0])
+        if not uid:
+            return method(self)
+        with _request_lock(uid):
+            return method(self)
+    return wrapper
+
 def _load_users_json():
     """Load the user registry from users.json (or SQLite if enabled)."""
     if USE_SQLITE:
@@ -69,6 +91,7 @@ def _user_data_path(user_id):
 # ---------------------------------------------------------------------------
 _mm_tickets = {}   # { ticket_id: {id, game_version, type, platform, phase, lobby_id, user_id} }
 _mm_lobbies = {}   # { lobby_id: {id, endpoint, state, users:[{id,access_key,ip},...]} }
+_paired_modes = {}  # { account_id: (ticket type, unix time paired) }
 _mm_next_id = 1
 _mm_lock = __import__("threading").Lock()
 
@@ -165,6 +188,10 @@ def _build_reach_table():
 
 XP_TO_REACH_LEVEL = _build_reach_table()
 XP_MAX_TOTAL      = XP_TO_REACH_LEVEL[MAX_LEVEL]  # lifetime XP at max level
+
+# Totals at which the daily bar pays a small reward. From the client's
+# CrownPiecesTable: tier start + marked notch + 1.
+SMALL_REWARD_CROWNS = {2, 4, 8, 10, 12, 14, 16, 22, 26, 30, 34, 38}
 
 def get_crown_cap(crowns_today):
     """Return the current daily crown cap based on crowns already earned."""
@@ -793,6 +820,18 @@ def _extract_uid_from_jwt(auth_header):
     return 0
 
 
+def find_user_by_login(username, user_id):
+    """The account with this username, if user_id is right. The user ID acts as
+    a low-security shared secret, so opponents (who can see your username
+    in-match) can't hijack the account."""
+    if USE_SQLITE:
+        user = _db.get_user_by_username(username)
+    else:
+        user = next((u for u in _load_users_json()
+                     if u.get("username", "").lower() == username.lower()), None)
+    return user if user and str(user["id"]) == str(user_id) else None
+
+
 def load_data(user_id=None):
     if USE_SQLITE:
         return _db.load_data(user_id)
@@ -870,14 +909,16 @@ def apply_currency_modifications(modifications, user_id=None):
             deltas[cid] += mod["amount"]
 
 
-# ── Match reward definitions ─────────────────────────────────────────────────
-# Reward definitions live in rewards.json next to this script — that's the
-# verbatim GOG-server `/rewards` response captured from the live game. The
-# file has 975 entries spanning level_up, rank_up, season_end, accomplishment,
-# quest_*, registration, etc. We serve it as-is on GET /rewards, and we look
-# up accomplishment entries by their `event_params.accomplishment` string
-# when granting rewards after a match.
-REWARDS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rewards.json")
+# ── Reward definitions ───────────────────────────────────────────────────────
+# rewards.json is the verbatim GOG-server `/rewards` response captured from the
+# live game: 975 entries spanning level_up, rank_up, season_end, accomplishment,
+# quest_*, registration, etc. We serve it as-is on GET /rewards, and pay from it.
+# It is CDPR's data, so the repo ships an empty one: a host puts the real file
+# into the data dir, which is also the only place a packaged host can read it.
+REWARDS_FILES = [
+    os.path.join(DATA_DIR, "rewards.json"),
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "rewards.json"),
+]
 
 _rewards_dump_cache = None
 
@@ -885,265 +926,186 @@ def load_rewards_dump():
     """Lazy-load the rewards.json dump, caching it for the process lifetime."""
     global _rewards_dump_cache
     if _rewards_dump_cache is None:
-        try:
-            with open(REWARDS_FILE, "r", encoding="utf-8") as f:
-                _rewards_dump_cache = json.load(f)
-        except FileNotFoundError:
-            print(f"[REWARDS] {REWARDS_FILE} not found — serving empty collection")
-            _rewards_dump_cache = {"items": [], "total_count": 0,
-                                   "limit": 2000, "page_token": "1",
-                                   "next_page_token": None}
-        except Exception as e:
-            print(f"[REWARDS] Failed to load {REWARDS_FILE}: {e}")
+        for path in REWARDS_FILES:
+            try:
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    dump = json.load(f)
+            except FileNotFoundError:
+                continue
+            except Exception as e:
+                print(f"[REWARDS] Failed to load {path}: {e}")
+                continue
+            if dump.get("items"):
+                print(f"[REWARDS] {len(dump['items'])} definitions from {path}")
+                _rewards_dump_cache = dump
+                break
+        else:
+            print("[REWARDS] no reward definitions found: levels, daily tiers and "
+                  "challenges will pay nothing")
             _rewards_dump_cache = {"items": [], "total_count": 0,
                                    "limit": 2000, "page_token": "1",
                                    "next_page_token": None}
     return _rewards_dump_cache
 
 
-def find_accomplishment_reward(acc_type):
-    """Return the rewards block for the named accomplishment, or None."""
+def find_reward(event_type, **params):
+    """Return the `rewards` block of the matching definition, or None."""
     for entry in load_rewards_dump().get("items", []):
-        if entry.get("event_type") != "accomplishment":
+        if entry.get("event_type") != event_type:
             continue
-        if entry.get("event_params", {}).get("accomplishment") != acc_type:
-            continue
-        opts = entry.get("rewards", {}).get("options", [])
-        if not opts:
-            return None
-        return opts[0].get("rewards") or {}
+        have = entry.get("event_params") or {}
+        if all(have.get(k) == v for k, v in params.items()):
+            return entry.get("rewards")
     return None
 
 
-def find_level_up_reward(level):
-    """Return the rewards block for the level_up event at `level`, or None."""
-    for entry in load_rewards_dump().get("items", []):
-        if entry.get("event_type") != "level_up":
-            continue
-        if entry.get("event_params", {}).get("level") != level:
-            continue
-        opts = entry.get("rewards", {}).get("options", [])
-        if not opts:
-            return None
-        return opts[0].get("rewards") or {}
-    return None
+def roll_reward(block):
+    """Pick the options a rewards block pays: everything with chance 1, then
+    weighted draws without repetition until all slots are filled."""
+    if not block:
+        return []
+    options = block.get("options") or []
+    slots   = block.get("slots") or 1
+    picked  = [o for o in options if o.get("chance", 1) >= 1][:slots]
+    rest    = [o for o in options if 0 < o.get("chance", 1) < 1]
+    while rest and len(picked) < slots:
+        choice = random.choices(rest, weights=[o["chance"] for o in rest])[0]
+        rest.remove(choice)
+        picked.append(choice)
+    return [o.get("rewards") or {} for o in picked]
 
 
-def grant_level_up_reward(data, level):
-    """Apply the level_up reward for `level` to `data` and return granted goods.
+RARITY_BY_NAME = {"Common": 1, "Rare": 2, "Epic": 4, "Legendary": 8}
 
-    Returns dict: {"currencies": [...], "items": [...], "cards": [...],
-                   "currency_totals": {"1": gold, "2": scraps, "3": powder}}
-    Does NOT touch XP or crown pieces -- those are already handled by the
-    caller before grant_level_up_reward is invoked.
-    """
-    reward = find_level_up_reward(level)
-    granted_currencies = []
-    granted_items      = []
-    granted_cards      = []
-
-    if reward is None:
-        currency_totals = {str(c["currency"]["id"]): c["amount"]
-                           for c in data.get("currencies", [])}
-        return {"currencies": [], "items": [], "cards": [],
-                "currency_totals": currency_totals}
-
-    # Currencies
-    for curr in (reward.get("currencies") or []):
-        cid    = curr["id"]
-        amount = curr.get("amount") or curr.get("min_amount") or 0
-        for c in data.setdefault("currencies", []):
-            if c["currency"]["id"] == cid:
-                c["amount"] = c.get("amount", 0) + amount
-                granted_currencies.append({"id": cid, "amount": amount})
-                break
-
-    # Items (kegs, vanity, etc.)
-    for it in (reward.get("item_definitions") or []):
-        item_def_id = it["id"]
-        if item_def_id == 1:
-            inv = data.setdefault("inventory", {})
-            inv["1"] = inv.get("1", 0) + 1
-        user_item_id = int(time.time() * 1000) + len(granted_items)
-        granted_items.append({"id": user_item_id, "item_def_id": item_def_id})
-
-    # Cards
-    pool = load_card_pool() if (reward.get("cards") or []) else None
-    for card in (reward.get("cards") or []):
-        try:
-            full_id = int(card["card_definition_id"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        template_id = full_id // 100
-        is_premium  = (full_id % 100) == 1
-        rarity = 1
-        if pool:
-            for r in (8, 4, 2, 1):
-                if template_id in pool.get(r, []):
-                    rarity = r
-                    break
-        amount = int(card.get("amount", 1) or 1)
-        for _ in range(amount):
-            new_id = data.setdefault("next_card_id", 100001)
-            data["next_card_id"] = new_id + 1
-            data.setdefault("cards", []).append({
-                "id": new_id,
-                "card_definition": {
-                    "id":               full_id,
-                    "card_template_id": template_id,
-                    "rarity":           rarity,
-                    "premium":          is_premium,
-                    "is_deleted":       False,
-                },
-                "state": "New",
-            })
-            granted_cards.append({
-                "id":                new_id,
-                "card_definition_id": full_id,
-                "rarity":            rarity,
-                "premium":           is_premium,
-            })
-
-    currency_totals = {str(c["currency"]["id"]): c["amount"]
-                       for c in data.get("currencies", [])}
-    return {
-        "currencies":      granted_currencies,
-        "items":           granted_items,
-        "cards":           granted_cards,
-        "currency_totals": currency_totals,
-    }
+def _pick_reward_card(card):
+    """Resolve a reward card to its full id. The dump names either a fixed
+    `card_definition_id` or, for a random card, an optional `card_rarity`."""
+    if "card_definition_id" in card:
+        return int(card["card_definition_id"])
+    pool = load_card_pool()
+    rarity = RARITY_BY_NAME.get(card.get("card_rarity"))
+    if rarity is None:   # any card: same odds as a keg's non-choosable cards
+        rarity = random.choices([1, 2, 4, 8], weights=[76, 20, 3, 1])[0]
+    return random.choice(pool[rarity]) * 100 + (1 if card.get("premium") else 0)
 
 
-def grant_reward(data, acc_type, rounds_won=1):
-    """Apply the reward for `acc_type` from rewards.json to `data` (currencies,
-    inventory, cards, experience) and return the granted goods so the broker
-    can announce them to the client.
+_granted_item_ids = itertools.count(int(time.time() * 1000))
 
-    Returns dict: { "currencies": [...], "items": [...], "cards": [...],
-                    "currency_totals": {"1": <gold>, "2": <scraps>, "3": <powder>} }
-    """
-    reward = find_accomplishment_reward(acc_type)
-    granted_currencies = []
-    granted_items      = []
-    granted_cards      = []
+def grant_goods(data, rewards):
+    """Add everything in `rewards` (a list of reward dicts) to the player's data.
 
-    if reward is None:
-        currency_totals = {str(c["currency"]["id"]): c["amount"]
-                           for c in data.get("currencies", [])}
-        return {"currencies": [], "items": [], "cards": [],
-                "currency_totals": currency_totals}
+    Returns the goods for the broker: {"currencies": [{id, amount}],
+    "items": [{id, item_def_id}], "cards": [{id, card_definition_id, rarity,
+    premium}]}. Amounts of the same currency are merged."""
+    amounts, items, cards = {}, [], []
+    for reward in rewards:
+        for curr in (reward.get("currencies") or []):
+            amount = curr.get("amount") or curr.get("min_amount") or 0
+            owned  = get_currency(data, curr["id"])
+            if owned and amount:
+                owned["amount"] += amount
+                amounts[curr["id"]] = amounts.get(curr["id"], 0) + amount
 
-    # ── Currencies ──
-    for curr in (reward.get("currencies") or []):
-        cid    = curr["id"]
-        amount = curr.get("amount") or curr.get("min_amount") or 0
-        for c in data.setdefault("currencies", []):
-            if c["currency"]["id"] == cid:
-                c["amount"] = c.get("amount", 0) + amount
-                granted_currencies.append({"id": cid, "amount": amount})
-                break
+        for it in (reward.get("item_definitions") or []):
+            item_def_id = int(it["id"])
+            # Card kegs are counted in the inventory. Everything else is a
+            # border/title/avatar, and every account already owns all of those
+            # (GET /items lists VANITY_ITEMS).
+            if item_def_id == 1:
+                inv = data.setdefault("inventory", {})
+                inv["1"] = inv.get("1", 0) + 1
+            items.append({"id": next(_granted_item_ids), "item_def_id": item_def_id})
 
-    # ── Items (kegs, vanity drops, etc.) ──
-    for it in (reward.get("item_definitions") or []):
-        item_def_id = it["id"]
-        # Card Keg (item def 1) → bump the keg count in inventory
-        if item_def_id == 1:
-            inv = data.setdefault("inventory", {})
-            inv["1"] = inv.get("1", 0) + 1
-        else:
-            # Vanity / other items → add to equipped_vanity-style "owned" tracking
-            # NB: the game pulls the full owned-vanity list from GET /items, which
-            # uses the static VANITY_ITEMS table. Items granted by rewards.json
-            # that aren't in VANITY_ITEMS yet won't show up in the trinket menu
-            # without extending that list.
-            pass
-        # Each granted item needs a unique user-item id so the client treats it
-        # as a distinct UserItem.
-        user_item_id = int(time.time() * 1000) + len(granted_items)
-        granted_items.append({"id": user_item_id, "item_def_id": item_def_id})
+        for card in (reward.get("cards") or []):
+            for _ in range(int(card.get("amount") or 1)):
+                full_id     = _pick_reward_card(card)
+                template_id = full_id // 100
+                is_premium  = (full_id % 100) == 1
+                pool        = load_card_pool()
+                rarity      = next((r for r in (8, 4, 2, 1) if template_id in pool.get(r, [])), 1)
+                new_id = data["next_card_id"]
+                data["next_card_id"] = new_id + 1
+                data["cards"].append({
+                    "id": new_id,
+                    "card_definition": {
+                        "id":               full_id,
+                        "card_template_id": template_id,
+                        "rarity":           rarity,
+                        "premium":          is_premium,
+                        "is_deleted":       False,
+                    },
+                    "state": "New",
+                })
+                cards.append({"id": new_id, "card_definition_id": full_id,
+                              "rarity": rarity, "premium": is_premium})
+    return {"currencies": [{"id": cid, "amount": a} for cid, a in amounts.items()],
+            "items": items, "cards": cards}
 
-    # ── Cards ──
-    # Dump shape per card: {"amount": int, "card_definition_id": "<full id as string>"}
-    # We need to:
-    #   - normalise card_definition_id to int (it ships as a string in the dump)
-    #   - grant `amount` copies
-    #   - look up rarity from the card pool so the granted UserCard has the right
-    #     metadata, and so the rewards screen shows the correct rarity glow
-    #   - append the card to data["cards"] so the player actually owns it
-    pool = load_card_pool() if (reward.get("cards") or []) else None
-    for card in (reward.get("cards") or []):
-        try:
-            full_id = int(card["card_definition_id"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        template_id = full_id // 100
-        is_premium  = (full_id % 100) == 1
-        rarity = 1
-        if pool:
-            for r in (8, 4, 2, 1):
-                if template_id in pool.get(r, []):
-                    rarity = r
-                    break
-        amount = int(card.get("amount", 1) or 1)
-        for _ in range(amount):
-            new_id = data.setdefault("next_card_id", 100001)
-            data["next_card_id"] = new_id + 1
-            data.setdefault("cards", []).append({
-                "id": new_id,
-                "card_definition": {
-                    "id":               full_id,
-                    "card_template_id": template_id,
-                    "rarity":           rarity,
-                    "premium":          is_premium,
-                    "is_deleted":       False,
-                },
-                "state": "New",
-            })
-            granted_cards.append({
-                "id": new_id,
-                "card_definition_id": full_id,
-                "rarity": rarity,
-                "premium": is_premium,
-            })
 
-    # ── XP / level ──
-    # Accomplishment/challenge completions are wins; award base-win XP plus the
-    # per-round performance bonus for the rounds actually won this match.
+def award_match_progress(data, won, rounds_won):
+    """Give one finished match its XP and crowns, and pay the levels and daily
+    rewards reached with them. Changes `data`; returns the before/after values
+    and the goods in the form the broker needs."""
+    maybe_reset_daily(data)
+
     xp_before = data.get("experience", 0)
-    data["experience"] = xp_before + compute_match_xp(True, rounds_won)
+    data["experience"] = xp_before + compute_match_xp(won, rounds_won)
     level_before, cells_before = compute_level_and_cells(xp_before)
     level_after,  cells_after  = compute_level_and_cells(data["experience"])
     data["level"]        = level_after
     data["filled_cells"] = cells_after
 
-    # ── Daily crown pieces (one per round won, up to daily cap) ──
-    maybe_reset_daily(data)
-    crowns_before  = data.get("crown_pieces_today", 0)
-    crowns_to_add = min(rounds_won, get_crown_cap(crowns_before) - crowns_before)
-    if crowns_to_add > 0:
-        data["crown_pieces_today"] = crowns_before + crowns_to_add
-    data["wins_today"] = data.get("wins_today", 0) + 1
-    crowns_after = data["crown_pieces_today"]
-    wins_today   = data["wins_today"]
+    # Crown pieces = rounds won, up to the end of the current daily tier.
+    crowns_before = data.get("crown_pieces_today", 0)
+    crowns_after  = max(crowns_before, min(crowns_before + rounds_won, get_crown_cap(crowns_before)))
+    data["crown_pieces_today"] = crowns_after
+    # "win of the day" only counts actual match wins.
+    data["wins_today"] = data.get("wins_today", 0) + (1 if won else 0)
 
-    currency_totals = {str(c["currency"]["id"]): c["amount"]
-                       for c in data.get("currencies", [])}
+    level_rewards = []
+    for level in range(level_before + 1, level_after + 1):
+        level_rewards += roll_reward(find_reward("level_up", level=level))
+    tier_rewards = []
+    for total in range(crowns_before + 1, crowns_after + 1):
+        if total in CROWN_TIERS:
+            tier_rewards += roll_reward(find_reward("progression_tier_finished",
+                                                    daily_progression_stage=CROWN_TIERS.index(total) + 1))
+        elif total in SMALL_REWARD_CROWNS:
+            tier_rewards += roll_reward(find_reward("progression_small_reward"))
 
+    # XP goes out WITHIN-LEVEL, not as lifetime totals: the client tracks XP in
+    # the current level (0..band width) and resets it on a level-up, so totals
+    # would make it show about a full level too much per match.
     return {
-        "currencies":      granted_currencies,
-        "items":           granted_items,
-        "cards":           granted_cards,
-        "currency_totals": currency_totals,
-        "xp_before":       xp_within_level(xp_before),
-        "xp_after":        xp_within_level(data["experience"]),
-        "level_before":    level_before,
-        "level_after":     level_after,
-        "cells_before":    cells_before,
-        "cells_after":     cells_after,
-        "crowns_before":   crowns_before,
-        "crowns_after":    crowns_after,
-        "wins_today":      wins_today,
+        "level_goods":   grant_goods(data, level_rewards),
+        "tier_goods":    grant_goods(data, tier_rewards),
+        "xp_before":     xp_within_level(xp_before),
+        "xp_after":      xp_within_level(data["experience"]),
+        "level_before":  level_before,
+        "level_after":   level_after,
+        "cells_before":  cells_before,
+        "cells_after":   cells_after,
+        "crowns_before": crowns_before,
+        "crowns_after":  crowns_after,
+        "wins_today":    data["wins_today"],
     }
+
+
+def trigger_broker(payload, data):
+    """Hand a result to broker.py, which pushes it to the player's client."""
+    payload["currency_totals"] = {str(c["currency"]["id"]): c["amount"]
+                                  for c in data.get("currencies", [])}
+    try:
+        import socket as _socket
+        s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        s.connect(("127.0.0.1", 8446))
+        trigger = json.dumps(payload)
+        header = "POST / HTTP/1.1\r\nContent-Length: " + str(len(trigger)) + "\r\n\r\n"
+        s.sendall(header.encode() + trigger.encode())
+        s.recv(64)
+        s.close()
+    except Exception as e:
+        print(f"[BROKER TRIGGER] Failed: {e}")
 
 
 class GwentHandler(BaseHTTPRequestHandler):
@@ -1213,20 +1175,37 @@ class GwentHandler(BaseHTTPRequestHandler):
 
     def handle_transaction(self, body, uid=None):
         try:
-            total_price = body.get("total_price", 0)
             products = body.get("products", [])
             data = load_data(uid)
 
-            # Deduct gold
-            for c in data["currencies"]:
-                if c["currency"]["id"] == 1:
-                    c["amount"] = max(0, c["amount"] - total_price)
-                    break
+            catalog = {p["id"]: p for p in self.get_shop_products()["items"]}
+            total_price = 0
+            for p in products:
+                product = catalog.get(str(p.get("product_id")))
+                if product is None:
+                    self.send_json({"error": "unknown_product",
+                                    "error_description": f"Unknown product {p.get('product_id')}"}, status=404)
+                    return
+                total_price += product["prices"][0]["price"] * int(p.get("count", 1))
 
-            # Track kegs in inventory
-            inventory = data.setdefault("inventory", {})
-            total_kegs = sum(p.get("count", 1) for p in products)
-            inventory["1"] = inventory.get("1", 0) + total_kegs
+            gold = get_currency(data, 1)
+            if gold["amount"] < total_price:
+                # The client refreshes its balance on this error code.
+                self.send_json({"error": "invalid_currency_amount",
+                                "error_description": "Not enough ore"}, status=400)
+                return
+            gold["amount"] -= total_price
+
+            # Deliver what the product contains: kegs or a currency.
+            for p in products:
+                for item in catalog[str(p["product_id"])]["items"]:
+                    count = item["count"] * int(p.get("count", 1))
+                    if item["type"] == "inventory_currency":
+                        get_currency(data, item["item_id"])["amount"] += count
+                    else:
+                        inventory = data.setdefault("inventory", {})
+                        key = str(item["item_id"])
+                        inventory[key] = inventory.get(key, 0) + count
             save_data(data, uid)
 
             transaction_id = int(time.time() * 1000)
@@ -1268,6 +1247,7 @@ class GwentHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     # --- GET ---
+    @_one_at_a_time_per_user
     def do_GET(self):
         path = self.path.split("?")[0]
         uid = _extract_user_id(path)
@@ -1278,13 +1258,20 @@ class GwentHandler(BaseHTTPRequestHandler):
 
         # ---- GOG Auth API (auth.gog.com) ----
         # GET /token — returns fake OAuth token; extracts user_id from the
-        # incoming refresh_token (format: "privateserver_{user_id}")
-        host = self.headers.get("Host", "")
-        if path == "/token" and "auth" in host:
+        # incoming refresh_token (format: "privateserver_{user_id}"), or checks
+        # username + user ID when the mod signs in directly.
+        if path == "/token":
             import secrets, base64 as _b64
             from urllib.parse import urlparse, parse_qs as _parse_qs
             qs = _parse_qs(urlparse(self.path).query)
             incoming_refresh = qs.get("refresh_token", [""])[0]
+            if qs.get("grant_type") == ["password"]:
+                user = find_user_by_login(qs.get("username", [""])[0], qs.get("password", [""])[0])
+                if user is None:
+                    print(f"[AUTH] sign-in refused for {qs.get('username')}")
+                    self.send_json({"error": "invalid_grant"}, status=401)
+                    return
+                incoming_refresh = f"privateserver_{user['id']}"
             # Extract user_id from "privateserver_{user_id}" token
             if incoming_refresh.startswith("privateserver_"):
                 user_id = incoming_refresh[len("privateserver_"):]
@@ -1930,6 +1917,7 @@ class GwentHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     # --- POST ---
+    @_one_at_a_time_per_user
     def do_POST(self):
         path = self.path.split("?")[0]
         length = int(self.headers.get("Content-Length", 0))
@@ -2089,8 +2077,6 @@ class GwentHandler(BaseHTTPRequestHandler):
             try:
                 body = json.loads(raw_body) if raw_body else {}
                 username = body.get("username", "").strip()
-                # user_id acts as a low-security shared secret so opponents (who
-                # can see your username in-match) can't hijack the account.
                 claimed_id = body.get("id")
                 if not username or claimed_id in (None, ""):
                     self.send_json({"error": "username and user ID are required"}, status=400)
@@ -2100,15 +2086,10 @@ class GwentHandler(BaseHTTPRequestHandler):
                 except (TypeError, ValueError):
                     self.send_json({"error": "user ID must be a number"}, status=400)
                     return
-                if USE_SQLITE:
-                    user = _db.get_user_by_username(username)
-                else:
-                    users = _load_users_json()
-                    user = next((u for u in users
-                                 if u.get("username", "").lower() == username.lower()), None)
+                user = find_user_by_login(username, claimed_id)
                 # Same 404 for "no such user" and "id mismatch" so the endpoint
                 # doesn't reveal whether a username exists.
-                if not user or int(user["id"]) != claimed_id:
+                if not user:
                     self.send_json({"error": "Username and user ID do not match"}, status=404)
                     return
                 print(f"[LOGIN] user={user['username']!r} id={user['id']}")
@@ -2262,82 +2243,28 @@ class GwentHandler(BaseHTTPRequestHandler):
         #Save accomplishments/quest rewards and progression
         elif re.match(r"^/users/\d+/accomplishments$", path):
             acc_type   = body.get("type", "")
-            rounds_won = int(body.get("rounds_won", body.get("wins_count", 1)) or 1)
             print(f"[ACCOMPLISHMENT] type={acc_type!r} body={body}")
-            granted = {"currencies": [], "items": [], "cards": [], "currency_totals": {}}
             if acc_type:
                 accomplishments = data.setdefault("accomplishments", [])
-                # Only grant the reward the FIRST time the player completes the
-                # accomplishment — repeat completions don't pay out again.
-                if not any(a.get("type") == acc_type for a in accomplishments):
+                # The accomplishment's own reward is paid only the FIRST time.
+                # Repeats still earn XP + crowns, and must still notify, or the
+                # outcome screen never completes.
+                goods = {"currencies": [], "items": [], "cards": []}
+                new_acc = next((a for a in accomplishments if a.get("type") == acc_type), None)
+                if new_acc is None:
                     new_acc = {
                         "id": str(int(time.time() * 1000)),
                         "type": acc_type
                     }
                     accomplishments.append(new_acc)
-                    granted = grant_reward(data, acc_type, rounds_won=rounds_won)
-                    save_data(data, uid)
-                else:
-                    new_acc = next(a for a in data["accomplishments"] if a.get("type") == acc_type)
-                    # On repeat: still award XP + crowns and fire notifications so the
-                    # outcome screen completes.
-                    maybe_reset_daily(data)
-                    xp_before = data.get("experience", 0)
-                    data["experience"] = xp_before + compute_match_xp(True, rounds_won)
-                    level_before, cells_before = compute_level_and_cells(xp_before)
-                    level_after,  cells_after  = compute_level_and_cells(data["experience"])
-                    data["level"]        = level_after
-                    data["filled_cells"] = cells_after
-                    crowns_before = data.get("crown_pieces_today", 0)
-                    crowns_to_add = min(rounds_won, get_crown_cap(crowns_before) - crowns_before)
-                    if crowns_to_add > 0:
-                        data["crown_pieces_today"] = crowns_before + crowns_to_add
-                    data["wins_today"] = data.get("wins_today", 0) + 1
-                    save_data(data, uid)
-                    granted = {
-                        "currencies":    [],
-                        "items":         [],
-                        "cards":         [],
-                        "currency_totals": {str(c["currency"]["id"]): c["amount"]
-                                            for c in data.get("currencies", [])},
-                        "xp_before":     xp_within_level(xp_before),
-                        "xp_after":      xp_within_level(data["experience"]),
-                        "level_before":  level_before,
-                        "level_after":   level_after,
-                        "cells_before":  cells_before,
-                        "cells_after":   cells_after,
-                        "crowns_before": crowns_before,
-                        "crowns_after":  data["crown_pieces_today"],
-                        "wins_today":    data["wins_today"],
-                    }
-                # Trigger broker to push reward notifications
-                try:
-                    import socket as _socket
-                    s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-                    s.connect(("127.0.0.1", 8446))
-                    trigger = json.dumps({
-                        "acc_type":        acc_type,
-                        "target_user_id":  str(uid) if uid else None,
-                        "currencies":      granted["currencies"],
-                        "items":           granted["items"],
-                        "cards":           granted["cards"],
-                        "currency_totals": granted["currency_totals"],
-                        "xp_before":       granted.get("xp_before", 0),
-                        "xp_after":        granted.get("xp_after", 0),
-                        "level_before":    granted.get("level_before", 1),
-                        "level_after":     granted.get("level_after", 1),
-                        "cells_before":    granted.get("cells_before", 0),
-                        "cells_after":     granted.get("cells_after", 0),
-                        "crowns_before":   granted.get("crowns_before", 0),
-                        "crowns_after":    granted.get("crowns_after", 0),
-                        "wins_today":      granted.get("wins_today", 1),
-                    })
-                    header = "POST / HTTP/1.1\r\nContent-Length: " + str(len(trigger)) + "\r\n\r\n"
-                    s.sendall(header.encode() + trigger.encode())
-                    s.recv(64)
-                    s.close()
-                except Exception as e:
-                    print(f"[BROKER TRIGGER] Failed: {e}")
+                    goods = grant_goods(data, roll_reward(find_reward("accomplishment", accomplishment=acc_type)))
+                # The client sends only the type. It is sent for wins, and a match
+                # is won with two rounds (RoundManager: Crowns >= 2).
+                progress = award_match_progress(data, True, 2)
+                save_data(data, uid)
+                trigger_broker({"acc_type": acc_type,
+                                "target_user_id": str(uid) if uid else None,
+                                **goods, **progress}, data)
             self.send_json(new_acc if acc_type else {})
 
         #Save favourite faction
@@ -2414,6 +2341,7 @@ class GwentHandler(BaseHTTPRequestHandler):
                     "phase": 0,
                     "lobby_id": None,
                     "user_id": ticket_id,  # unique per-ticket user identifier
+                    "account_id": _extract_uid_from_jwt(auth),
                 }
                 _mm_tickets[ticket_id] = ticket
 
@@ -2422,6 +2350,8 @@ class GwentHandler(BaseHTTPRequestHandler):
                            if t["id"] != ticket_id and t["phase"] == 0]
                 if waiting:
                     other = waiting[0]
+                    for t in (ticket, other):
+                        _paired_modes[t["account_id"]] = (t["type"], time.time())
                     lobby_id = _mm_next_id
                     _mm_next_id += 1
 
@@ -2695,6 +2625,7 @@ class GwentHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     # --- PUT ---
+    @_one_at_a_time_per_user
     def do_PUT(self):
         path = self.path.split("?")[0]
         uid = _extract_user_id(path)
@@ -2842,6 +2773,7 @@ class GwentHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
     # --- DELETE ---
+    @_one_at_a_time_per_user
     def do_DELETE(self):
         path = self.path.split("?")[0]
         uid = _extract_user_id(path)
@@ -2879,6 +2811,14 @@ class GwentHandler(BaseHTTPRequestHandler):
             print(f"[UNHANDLED DELETE] {self.path}")
             self.send_response(404)
             self.end_headers()
+
+
+def _match_mode(user_id, game_id):
+    """Queue type a match came from. The relay stamps game_id with the unix time
+    the match started, so an older pairing that never got played is ignored.
+    Friend matches have no ticket and come out as "unknown"."""
+    mode, paired_at = _paired_modes.get(int(user_id), ("unknown", 0))
+    return mode if -5 <= game_id - paired_at < 120 else "unknown"
 
 
 # ── Internal game-finish handler (plain HTTP on port 8444, called by relay.py) ──
@@ -3002,46 +2942,16 @@ class InternalHandler(BaseHTTPRequestHandler):
             won        = bool(body.get("won", rounds_won >= 2))
             game_id    = int(body.get("game_id", 0) or 0)
             uid        = body.get("user_id")  # Optional; relay can pass this
-            data = load_data(uid)
-            maybe_reset_daily(data)
-
-            # Award XP: base (win/loss) + per-round performance bonus.
-            xp_before = data.get("experience", 0)
-            data["experience"] = xp_before + compute_match_xp(won, rounds_won)
-            level_before, cells_before = compute_level_and_cells(xp_before)
-            level_after,  cells_after  = compute_level_and_cells(data["experience"])
-            data["level"]        = level_after
-            data["filled_cells"] = cells_after
-
-            # Award crown pieces = rounds actually won this match (0/1/2),
-            # capped at the daily cap. A loser who won one round still gets 1.
-            crowns_before = data.get("crown_pieces_today", 0)
-            crowns_to_add = min(rounds_won, get_crown_cap(crowns_before) - crowns_before)
-            if crowns_to_add > 0:
-                data["crown_pieces_today"] = crowns_before + crowns_to_add
-            # "win of the day" only counts actual match wins.
-            if won:
-                data["wins_today"] = data.get("wins_today", 0) + 1
-            crowns_after = data["crown_pieces_today"]
-            wins_today   = data["wins_today"]
-
-            # Award level-up rewards for every level crossed this match.
-            # grant_level_up_reward() mutates `data` in place for currencies/items/cards.
-            lu_currencies = []
-            lu_items      = []
-            lu_cards      = []
-            if level_after > level_before:
-                for lvl in range(level_before + 1, level_after + 1):
-                    lu = grant_level_up_reward(data, lvl)
-                    lu_currencies.extend(lu.get("currencies", []))
-                    lu_items.extend(lu.get("items", []))
-                    lu_cards.extend(lu.get("cards", []))
-                if lu_currencies or lu_items or lu_cards:
-                    print(f"[GAME FINISH] level-up rewards levels "
-                          f"{level_before+1}-{level_after}: "
-                          f"currencies={lu_currencies} items={lu_items} cards={lu_cards}")
-
-            save_data(data, uid)
+            with _request_lock(uid):
+                # Each match pays a player once, also if it is reported twice.
+                if USE_SQLITE and uid and game_id and not _db.record_match(
+                        game_id, uid, _match_mode(uid, game_id), "relay", won, rounds_won):
+                    print(f"[GAME FINISH] game_id={game_id} user={uid} already paid, ignoring")
+                    self._send_json(200, {"status": "duplicate"})
+                    return
+                data = load_data(uid)
+                progress = award_match_progress(data, won, rounds_won)
+                save_data(data, uid)
 
             # Record opponent pairing for recent-opponents list
             if game_id and uid:
@@ -3073,52 +2983,10 @@ class InternalHandler(BaseHTTPRequestHandler):
                             _recent_opponents[me["user_id"]] = opps[:20]
                     del _game_finish_pairs[game_id]
 
-            # Send WITHIN-LEVEL XP (NOT lifetime totals). The client tracks XP
-            # within the current level (0..band width) and resets on level-up.
-            # experience_change.from = within-level XP of the from-level,
-            # experience_change.to   = within-level XP of the to-level. The
-            # client's ExperienceToDistribute() then equals exactly the XP gained
-            # (verified for no-level-up AND level-up). Sending lifetime totals here
-            # made the level-up branch ((next-from)+to) overshoot by ~a full level,
-            # which is why the player gained far too much XP per match.
-            xp_wl_before = xp_within_level(xp_before)
-            xp_wl_after  = xp_within_level(data["experience"])
-
-            print(f"[GAME FINISH] xp {xp_before}->{data['experience']} "
-                  f"(within-level {xp_wl_before}->{xp_wl_after}) "
-                  f"level {level_before}->{level_after} "
-                  f"crowns {crowns_before}->{crowns_after} "
-                  f"wins_today={wins_today}")
-
-            # Trigger broker
-            try:
-                import socket as _socket
-                s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-                s.connect(("127.0.0.1", 8446))
-                trigger = json.dumps({
-                    "game_id":         game_id,
-                    "target_user_id":  str(uid) if uid else None,
-                    "currencies":      lu_currencies,
-                    "items":           lu_items,
-                    "cards":           lu_cards,
-                    "currency_totals": {str(c["currency"]["id"]): c["amount"]
-                                        for c in data.get("currencies", [])},
-                    "xp_before":       xp_wl_before,
-                    "xp_after":        xp_wl_after,
-                    "level_before":    level_before,
-                    "level_after":     level_after,
-                    "cells_before":    cells_before,
-                    "cells_after":     cells_after,
-                    "crowns_before":   crowns_before,
-                    "crowns_after":    crowns_after,
-                    "wins_today":      wins_today,
-                })
-                hdr = "POST / HTTP/1.1\r\nContent-Length: " + str(len(trigger)) + "\r\n\r\n"
-                s.sendall(hdr.encode() + trigger.encode())
-                s.recv(64)
-                s.close()
-            except Exception as e:
-                print(f"[GAME FINISH] Broker trigger failed: {e}")
+            print(f"[GAME FINISH] game_id={game_id} user={uid} won={won} {progress}")
+            trigger_broker({"game_id": game_id,
+                            "target_user_id": str(uid) if uid else None,
+                            **progress}, data)
 
             body_resp = b"OK"
             self.send_response(200)
@@ -3135,27 +3003,122 @@ import threading as _threading
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
-server = ThreadedHTTPServer(("0.0.0.0", 8443), GwentHandler)
-context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-_cert_dir = os.environ.get(
-    "GWENT_CERT_DIR",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "Nginx", "conf"),
-)
-context.load_cert_chain(
-    os.path.join(_cert_dir, "fake.crt"),
-    os.path.join(_cert_dir, "fake.key")
-)
-server.socket = context.wrap_socket(server.socket, server_hostname="seawolf-deck.gog.com")
-
 class _ThreadedInternalServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
-internal_server = _ThreadedInternalServer(("127.0.0.1", 8444), InternalHandler)
-_threading.Thread(target=internal_server.serve_forever, daemon=True).start()
-print("[SERVER] Internal game-finish listener on 127.0.0.1:8444")
-internal_server2 = _ThreadedInternalServer(("0.0.0.0", 8447), InternalHandler)
-_threading.Thread(target=internal_server2.serve_forever, daemon=True).start()
-print("[SERVER] Internal game-invite listener on 127.0.0.1:8447")
 
-print("Gwent server running on port 8443")
-server.serve_forever()
+class InviteHandler(InternalHandler):
+    """The part of InternalHandler that players' clients need. Port 8447 is open
+    to the internet, so everything else (match results!) stays on 8444."""
+    def _allowed(self):
+        if self.path.startswith(("/internal/game_invitations/", "/internal/friends_rev/")):
+            return True
+        # Closing with an unread body would reset the connection before the 404 arrives.
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.send_response(404)
+        self.end_headers()
+        return False
+
+    def do_GET(self):
+        if self._allowed():
+            super().do_GET()
+
+    def do_POST(self):
+        if self._allowed():
+            super().do_POST()
+
+
+DIRECT_PORT = 8448   # must match DirectConnect.cs in the mod
+
+STATIC_DIR = next((d for d in (os.path.join(DATA_DIR, "static"),
+                               os.path.join(os.path.dirname(os.path.abspath(__file__)), "static"))
+                   if os.path.isdir(d)), "")
+
+# What nginx answers itself, by service host and path.
+KEG_ITEM_DEFINITION = {
+    "id": 1,
+    "item_template": {"id": 1, "name": "Card Keg", "category": "CardPack", "consumable": True},
+    "parameters": {"chooseable_count": 1, "non_chooseable_count": 4,
+                   "chooseable_restrictions": {"rarity": 2, "premium": False}},
+}
+STATIC_FILES = [
+    (r"^seawolf-shop\.gog\.com/platforms/GOG/products$", "shop/platforms/GOG/products"),
+    (r"^seawolf-(config|deck|inventory)\.gog\.com/card_definitions/prices$", "card_definitions/prices"),
+    (r"^seawolf-config\.gog\.com/(game/[\w.-]+(?:/[\w.-]+)*)$", None),
+]
+
+
+class DirectHandler(GwentHandler):
+    """Plain HTTP for clients whose mod connects directly, without the launcher's
+    proxies, nginx or certificates. The game's own requests carry the service in
+    the path (/host/seawolf-deck.gog.com/users/1/cards), because /public means
+    something else on each service. GOG's library can't do that, but its
+    requests are unambiguous."""
+
+    def _handle(self, method):
+        m = re.match(r"^/host/([\w.-]+)(/.*)$", self.path)
+        if m:
+            host, self.path = m.groups()
+            self.headers.replace_header("Host", host)
+        else:
+            host = ""
+        path = self.path.split("?")[0]
+        if method == "GET" and self._static(host, path):
+            return
+        getattr(super(), "do_" + method)()
+
+    def _static(self, host, path):
+        if path == "/item_definitions":
+            self.send_json(self.collection_response([KEG_ITEM_DEFINITION]))
+            return True
+        for pattern, name in STATIC_FILES:
+            m = re.match(pattern, host + path)
+            if not m:
+                continue
+            name = name or m.group(1)
+            file = os.path.join(STATIC_DIR, *name.split("/"))
+            if ".." in name or not os.path.isfile(file):
+                break
+            with open(file, "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", len(body))
+            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        return False
+
+    def do_GET(self):    self._handle("GET")
+    def do_POST(self):   self._handle("POST")
+    def do_PUT(self):    self._handle("PUT")
+    def do_DELETE(self): self._handle("DELETE")
+
+
+if __name__ == "__main__":
+    direct_server = ThreadedHTTPServer(("0.0.0.0", DIRECT_PORT), DirectHandler)
+    _threading.Thread(target=direct_server.serve_forever, daemon=True).start()
+    print(f"[SERVER] Direct connections (plain HTTP) on port {DIRECT_PORT}")
+
+    server = ThreadedHTTPServer(("0.0.0.0", 8443), GwentHandler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    _cert_dir = os.environ.get(
+        "GWENT_CERT_DIR",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "Nginx", "conf"),
+    )
+    context.load_cert_chain(
+        os.path.join(_cert_dir, "fake.crt"),
+        os.path.join(_cert_dir, "fake.key")
+    )
+    server.socket = context.wrap_socket(server.socket, server_hostname="seawolf-deck.gog.com")
+
+    internal_server = _ThreadedInternalServer(("127.0.0.1", 8444), InternalHandler)
+    _threading.Thread(target=internal_server.serve_forever, daemon=True).start()
+    print("[SERVER] Internal game-finish listener on 127.0.0.1:8444")
+    internal_server2 = _ThreadedInternalServer(("0.0.0.0", 8447), InviteHandler)
+    _threading.Thread(target=internal_server2.serve_forever, daemon=True).start()
+    print("[SERVER] Game-invite listener on 0.0.0.0:8447")
+
+    print("Gwent server running on port 8443")
+    server.serve_forever()

@@ -565,80 +565,32 @@ def handle_client(conn, addr):
 
 # ── Notification sequence ─────────────────────────────────────────────────────
 
-def send_accomplishment_notifications(game_id=0, currencies=None, items=None,
-                                       cards=None, currency_totals=None,
-                                       xp_before=0, xp_after=0,
-                                       level_before=1, level_after=1,
-                                       cells_before=0, cells_after=0,
-                                       crowns_before=0, crowns_after=0,
-                                       wins_today=1, target_user_id=None):
-    """Push the notifications that follow a casual multiplayer match.
+NO_GOODS = {"currencies": [], "items": [], "cards": []}
 
-    For multiplayer casual the outcome screen keys MatchRewardData by the
-    numeric game_id from GameLogId (set via the GameFinished lobby event).
-    MatchRewardManager.ProcessNotification routes by context.game_id when
-    present, so all contexts must use {"game_id": game_id} — NOT {"type": ...}.
 
-    The accomplishment_activated promise is intentionally omitted: it is only
-    consumed by AppOutcomeAccomplishmentWaitingState, which is only created for
-    challenge/holiday wins.  For casual multiplayer the outcome screen creates
-    LevelState and RewardState only (SetupOutcomeScreenForRegularGame), so
-    nobody watches AccomplishmentActivated.
-
-    CheckAllRewardsCompletion requires three packs to complete:
-      - ExperienceRewardPack    (profile_progress_reward promise + profile_progress)
-      - CrownPiecesRewardPack   (tier_progress_reward promise + profile_progress)
-      - GameFinishedSpecial     (game_finish_reward promise)
-    """
-    currencies      = currencies      or []
-    items           = items           or []
-    cards           = cards           or []
-    currency_totals = currency_totals or {}
-
-    ts  = int(time.time() * 1000)
-    ctx = {"game_id": game_id}
-
-    notifications = [
-        {
-            "id": ts,
-            "type": "reward_promise",
-            "context": dict(ctx, tag="profile_progress_reward"),
-            "payload": {"items_added": 0, "currencies_added": 0, "cards_added": 0},
+def _promise(ctx, tag, goods):
+    """Announce a reward pack. The client only shows goods that were promised
+    here, and waits until as many have arrived."""
+    return {
+        "type": "reward_promise",
+        "context": dict(ctx, tag=tag),
+        "payload": {
+            "items_added":      len(goods["items"]),
+            "currencies_added": len(goods["currencies"]),
+            "cards_added":      len(goods["cards"]),
         },
-        {
-            "id": ts+1,
-            "type": "reward_promise",
-            "context": dict(ctx, tag="tier_progress_reward"),
-            "payload": {"items_added": 0, "currencies_added": 0, "cards_added": 0},
-        },
-        {
-            "id": ts+2,
-            "type": "reward_promise",
-            "context": dict(ctx, tag="game_finish_reward"),
-            "payload": {"items_added": 0, "currencies_added": 0, "cards_added": 0},
-        },
-        {
-            "id": ts+3,
-            "type": "profile_progress",
-            "context": ctx,
-            "payload": {
-                "level_change":         {"from": level_before,  "to": level_after},
-                "experience_change":    {"from": xp_before,     "to": xp_after},
-                "cells_change":         {"from": cells_before,  "to": cells_after},
-                "crown_pieces":         {"from": crowns_before, "to": crowns_after},
-                "win_of_day_number":    wins_today,
-                "small_reward_reached": crowns_after >= 2,
-                "tier_complete":        crowns_after >= get_crown_cap(crowns_before),
-            },
-        },
-    ]
+    }
 
-    # ── Currencies ──
-    if currencies:
-        notifications.append({
-            "id": ts+4,
+
+def _goods_added(ctx, tag, goods, currency_totals):
+    """The goods of one reward pack. The client accepts only ONE notification
+    of each kind per pack, so all goods of a kind go out together."""
+    ctx = dict(ctx, tag=tag)
+    out = []
+    if goods["currencies"]:
+        out.append({
             "type": "currencies_added",
-            "context": dict(ctx, tag="game_finish_reward"),
+            "context": ctx,
             "payload": {
                 "currencies_added": [
                     {
@@ -646,17 +598,14 @@ def send_accomplishment_notifications(game_id=0, currencies=None, items=None,
                         "amount_added": c["amount"],
                         "amount_total": int(currency_totals.get(str(c["id"]), 0)),
                     }
-                    for c in currencies
+                    for c in goods["currencies"]
                 ]
             },
         })
-
-    # ── Items (kegs/vanity) ──
-    if items:
-        notifications.append({
-            "id": ts+5,
+    if goods["items"]:
+        out.append({
             "type": "items_added",
-            "context": dict(ctx, tag="game_finish_reward"),
+            "context": ctx,
             "payload": {
                 "items_added": [
                     {
@@ -664,189 +613,86 @@ def send_accomplishment_notifications(game_id=0, currencies=None, items=None,
                         "item_definition": {"id": it["item_def_id"]},
                         "state":           "New",
                     }
-                    for it in items
+                    for it in goods["items"]
                 ]
             },
         })
-
-    # ── Cards ──
-    if cards:
-        notifications.append({
-            "id": ts+6,
+    if goods["cards"]:
+        out.append({
             "type": "cards_added",
-            "context": dict(ctx, tag="game_finish_reward"),
+            "context": ctx,
             "payload": {
                 "cards_added": [
                     {
-                        "id": card.get("id", ts+6),
+                        "id": card["id"],
                         "card_definition": {
                             "id":               card["card_definition_id"],
                             "card_template_id": card["card_definition_id"] // 100,
-                            "rarity":           card.get("rarity", 1),
-                            "premium":          card.get("premium", False),
+                            "rarity":           card["rarity"],
+                            "premium":          card["premium"],
                             "is_deleted":       False,
                         },
                     }
-                    for card in cards
+                    for card in goods["cards"]
                 ]
             },
         })
+    return out
+
+
+def send_match_notifications(result, target_user_id=None):
+    """Push everything the outcome screen waits for after a finished match.
+    `result` is the payload server.py's trigger_broker() sends.
+
+    A multiplayer match is keyed by the numeric game_id from GameLogId (set via
+    the GameFinished lobby event), so its contexts are {"game_id": ...}.
+    A challenge / holiday win is keyed by the accomplishment NAME instead:
+    {"type": ...} and NO game_id, or MatchRewardManager routes it wrongly.
+
+    The client needs these packs to complete:
+      - ExperienceRewardPack  (profile_progress_reward + profile_progress): level-up goods
+      - CrownPiecesRewardPack (tier_progress_reward + profile_progress): daily reward goods
+      - GameFinishedSpecial   (game_finish_reward)
+      - challenges only: AccomplishmentRewardPack (accomplishment_activated).
+        Its screen hangs in the waiting state without this promise; multiplayer
+        never shows that screen.
+    """
+    acc_type = result.get("acc_type")
+    totals   = result.get("currency_totals") or {}
+    if acc_type:
+        ctx = {"type": acc_type}
+    else:
+        ctx = {"game_id": int(result.get("game_id", 0) or 0)}
+
+    packs = [
+        ("profile_progress_reward", result.get("level_goods") or NO_GOODS),
+        ("tier_progress_reward",    result.get("tier_goods")  or NO_GOODS),
+        ("game_finish_reward",      NO_GOODS),
+    ]
+    if acc_type:
+        packs.append(("accomplishment_activated",
+                      {kind: result.get(kind) or [] for kind in NO_GOODS}))
+
+    notifications = [_promise(ctx, tag, goods) for tag, goods in packs]
+    notifications.append({
+        "type": "profile_progress",
+        "context": ctx,
+        "payload": {
+            "level_change":         {"from": result["level_before"],  "to": result["level_after"]},
+            "experience_change":    {"from": result["xp_before"],     "to": result["xp_after"]},
+            "cells_change":         {"from": result["cells_before"],  "to": result["cells_after"]},
+            "crown_pieces":         {"from": result["crowns_before"], "to": result["crowns_after"]},
+            "win_of_day_number":    result["wins_today"],
+            "small_reward_reached": result["crowns_after"] >= 2,
+            "tier_complete":        result["crowns_after"] >= get_crown_cap(result["crowns_before"]),
+        },
+    })
+    for tag, goods in packs:
+        notifications += _goods_added(ctx, tag, goods, totals)
 
     # The native Galaxy SDK occasionally drops pushes if they arrive while it
     # is still settling its subscription state. A small lead-in delay plus a
     # generous gap between frames makes dispatch deterministic in practice.
-    time.sleep(0.25)
-    for n in notifications:
-        push_notification(n, target_user_id=target_user_id)
-        time.sleep(0.2)
-
-
-def send_challenge_accomplishment_notifications(
-        acc_type, currencies=None, items=None, cards=None, currency_totals=None,
-        xp_before=0, xp_after=0, level_before=1, level_after=1,
-        cells_before=0, cells_after=0, crowns_before=0, crowns_after=0,
-        wins_today=1, target_user_id=None):
-    """Push the notifications that follow a CHALLENGE / holiday-event win.
-
-    Unlike casual multiplayer (which keys MatchRewardData by the numeric
-    game_id from GameFinished), the challenge outcome screen fetches its
-    reward data via MatchRewardManager.GetRewardForAccomplishment(accomplishment)
-    -- i.e. keyed by the accomplishment NAME. On the wire that means the
-    notification Context must carry {"type": <accomplishment>} and NO game_id,
-    so MatchRewardManager.ProcessNotification routes by Context.Type.
-
-    Crucially, AppOutcomeAccomplishmentState sits in its WaitingState until the
-    AccomplishmentRewardPack (RewardSource.AccomplishmentActivated) completes.
-    That pack only completes when it receives a reward_promise tagged
-    "accomplishment_activated" (plus matching *_added notifications if the
-    promise declares any goods). Omitting it -- as the casual path does -- is
-    exactly what left challenge screens hanging. So we always emit the
-    accomplishment_activated promise here, declaring the goods counts, and then
-    the matching currencies/items/cards notifications.
-
-    We also emit the Experience (profile_progress_reward) and CrownPieces
-    (tier_progress_reward) packs plus the profile_progress payload, all keyed by
-    the same {"type": acc_type} context, because the challenge outcome screen
-    also creates a LevelState that consumes them.
-    """
-    currencies      = currencies      or []
-    items           = items           or []
-    cards           = cards           or []
-    currency_totals = currency_totals or {}
-
-    ts  = int(time.time() * 1000)
-    ctx = {"type": acc_type}
-
-    n_curr = len(currencies)
-    n_item = len(items)
-    n_card = len(cards)
-
-    notifications = [
-        # Experience + CrownPieces packs (same as casual, but keyed by type).
-        {
-            "id": ts,
-            "type": "reward_promise",
-            "context": dict(ctx, tag="profile_progress_reward"),
-            "payload": {"items_added": 0, "currencies_added": 0, "cards_added": 0},
-        },
-        {
-            "id": ts+1,
-            "type": "reward_promise",
-            "context": dict(ctx, tag="tier_progress_reward"),
-            "payload": {"items_added": 0, "currencies_added": 0, "cards_added": 0},
-        },
-        # The accomplishment_activated promise -- THIS is what the challenge
-        # outcome screen's WaitingState blocks on. Declare the goods counts so
-        # AccomplishmentRewardPack.IsComplete() knows how many *_added to expect.
-        {
-            "id": ts+2,
-            "type": "reward_promise",
-            "context": dict(ctx, tag="accomplishment_activated"),
-            "payload": {
-                "items_added":      n_item,
-                "currencies_added": n_curr,
-                "cards_added":      n_card,
-            },
-        },
-        # GameFinishedSpecial promise (kept for parity with the casual flow).
-        {
-            "id": ts+3,
-            "type": "reward_promise",
-            "context": dict(ctx, tag="game_finish_reward"),
-            "payload": {"items_added": 0, "currencies_added": 0, "cards_added": 0},
-        },
-        {
-            "id": ts+4,
-            "type": "profile_progress",
-            "context": ctx,
-            "payload": {
-                "level_change":         {"from": level_before,  "to": level_after},
-                "experience_change":    {"from": xp_before,     "to": xp_after},
-                "cells_change":         {"from": cells_before,  "to": cells_after},
-                "crown_pieces":         {"from": crowns_before, "to": crowns_after},
-                "win_of_day_number":    wins_today,
-                "small_reward_reached": crowns_after >= 2,
-                "tier_complete":        crowns_after >= get_crown_cap(crowns_before),
-            },
-        },
-    ]
-
-    # The accomplishment reward goods, tagged accomplishment_activated so they
-    # land in the AccomplishmentRewardPack and complete it.
-    if currencies:
-        notifications.append({
-            "id": ts+5,
-            "type": "currencies_added",
-            "context": dict(ctx, tag="accomplishment_activated"),
-            "payload": {
-                "currencies_added": [
-                    {
-                        "id":           c["id"],
-                        "amount_added": c["amount"],
-                        "amount_total": int(currency_totals.get(str(c["id"]), 0)),
-                    }
-                    for c in currencies
-                ]
-            },
-        })
-    if items:
-        notifications.append({
-            "id": ts+6,
-            "type": "items_added",
-            "context": dict(ctx, tag="accomplishment_activated"),
-            "payload": {
-                "items_added": [
-                    {
-                        "id":              it["id"],
-                        "item_definition": {"id": it["item_def_id"]},
-                        "state":           "New",
-                    }
-                    for it in items
-                ]
-            },
-        })
-    if cards:
-        notifications.append({
-            "id": ts+7,
-            "type": "cards_added",
-            "context": dict(ctx, tag="accomplishment_activated"),
-            "payload": {
-                "cards_added": [
-                    {
-                        "id": card.get("id", ts+7),
-                        "card_definition": {
-                            "id":               card["card_definition_id"],
-                            "card_template_id": card["card_definition_id"] // 100,
-                            "rarity":           card.get("rarity", 1),
-                            "premium":          card.get("premium", False),
-                            "is_deleted":       False,
-                        },
-                    }
-                    for card in cards
-                ]
-            },
-        })
-
     time.sleep(0.25)
     for n in notifications:
         push_notification(n, target_user_id=target_user_id)
@@ -896,9 +742,9 @@ def notification_trigger_server():
     game_id must match the numeric GameServiceID the relay sent via GameFinished."""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("0.0.0.0", TRIGGER_PORT))
+    s.bind(("127.0.0.1", TRIGGER_PORT))   # server.py only, never players
     s.listen(5)
-    print(f"[BROKER] Trigger server on 0.0.0.0:{TRIGGER_PORT}")
+    print(f"[BROKER] Trigger server on 127.0.0.1:{TRIGGER_PORT}")
     while True:
         conn, addr = s.accept()
         print(f"[BROKER] Trigger connection from {addr}")
@@ -925,7 +771,6 @@ def notification_trigger_server():
 
             # Route by notification type when present (e.g. good_game from GG endpoint).
             notif_type = payload.get("type", "")
-            acc_type   = payload.get("acc_type", "")
             target_uid = payload.get("target_user_id")  # optional: target a specific user
             if notif_type == "friend_invite":
                 print(f"[BROKER] Trigger friend_invite target={target_uid}: {payload}")
@@ -941,62 +786,12 @@ def notification_trigger_server():
                     args=(payload, target_uid),
                     daemon=True,
                 ).start()
-            elif acc_type:
-                # CHALLENGE / holiday-event win from /users/{id}/accomplishments.
-                # These are keyed by accomplishment NAME (Context.Type), not
-                # game_id, and MUST include the accomplishment_activated pack or
-                # the challenge outcome screen hangs in its waiting state.
-                currencies      = payload.get("currencies", []) or []
-                items           = payload.get("items",      []) or []
-                cards           = payload.get("cards",      []) or []
-                currency_totals = payload.get("currency_totals", {}) or {}
-                xp_before       = payload.get("xp_before",    0)
-                xp_after        = payload.get("xp_after",     0)
-                level_before    = payload.get("level_before", 1)
-                level_after     = payload.get("level_after",  1)
-                cells_before    = payload.get("cells_before", 0)
-                cells_after     = payload.get("cells_after",  0)
-                crowns_before   = payload.get("crowns_before", 0)
-                crowns_after    = payload.get("crowns_after",  0)
-                wins_today      = payload.get("wins_today",    1)
-                print(f"[BROKER] Trigger accomplishment={acc_type!r} target={target_uid} "
-                      f"currencies={currencies} items={items} cards={cards} "
-                      f"xp={xp_before}->{xp_after} level={level_before}->{level_after} "
-                      f"crowns={crowns_before}->{crowns_after} wins_today={wins_today}")
-                threading.Thread(
-                    target=send_challenge_accomplishment_notifications,
-                    args=(acc_type, currencies, items, cards, currency_totals,
-                          xp_before, xp_after, level_before, level_after,
-                          cells_before, cells_after, crowns_before, crowns_after,
-                          wins_today, target_uid),
-                    daemon=True,
-                ).start()
             else:
-                # Standard post-match reward trigger from /internal/game_finish.
-                game_id         = int(payload.get("game_id", 0) or 0)
-                currencies      = payload.get("currencies", []) or []
-                items           = payload.get("items",      []) or []
-                cards           = payload.get("cards",      []) or []
-                currency_totals = payload.get("currency_totals", {}) or {}
-                xp_before       = payload.get("xp_before",    0)
-                xp_after        = payload.get("xp_after",     0)
-                level_before    = payload.get("level_before", 1)
-                level_after     = payload.get("level_after",  1)
-                cells_before    = payload.get("cells_before", 0)
-                cells_after     = payload.get("cells_after",  0)
-                crowns_before   = payload.get("crowns_before", 0)
-                crowns_after    = payload.get("crowns_after",  0)
-                wins_today      = payload.get("wins_today",    1)
-                print(f"[BROKER] Trigger game_id={game_id} target={target_uid} "
-                      f"currencies={currencies} items={items} cards={cards} "
-                      f"xp={xp_before}->{xp_after} level={level_before}->{level_after} "
-                      f"crowns={crowns_before}->{crowns_after} wins_today={wins_today}")
+                # Finished match or challenge, from server.py's trigger_broker().
+                print(f"[BROKER] Trigger target={target_uid}: {payload}")
                 threading.Thread(
-                    target=send_accomplishment_notifications,
-                    args=(game_id, currencies, items, cards, currency_totals,
-                          xp_before, xp_after, level_before, level_after,
-                          cells_before, cells_after, crowns_before, crowns_after,
-                          wins_today, target_uid),
+                    target=send_match_notifications,
+                    args=(payload, target_uid),
                     daemon=True,
                 ).start()
             conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
@@ -1012,14 +807,15 @@ def notification_trigger_server():
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
-broker_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-broker_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-broker_sock.bind(("0.0.0.0", WS_PORT))
-broker_sock.listen(5)
-print(f"[BROKER] WebSocket broker on 0.0.0.0:{WS_PORT}")
+if __name__ == "__main__":
+    broker_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    broker_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    broker_sock.bind(("0.0.0.0", WS_PORT))
+    broker_sock.listen(5)
+    print(f"[BROKER] WebSocket broker on 0.0.0.0:{WS_PORT}")
 
-threading.Thread(target=notification_trigger_server, daemon=True).start()
+    threading.Thread(target=notification_trigger_server, daemon=True).start()
 
-while True:
-    conn, addr = broker_sock.accept()
-    threading.Thread(target=handle_client, args=(conn, addr), daemon=True).start()
+    while True:
+        conn, addr = broker_sock.accept()
+        threading.Thread(target=handle_client, args=(conn, addr), daemon=True).start()
