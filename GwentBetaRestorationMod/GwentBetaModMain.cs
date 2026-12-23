@@ -1778,8 +1778,11 @@ namespace GwentBetaRestorationMod
             catch { return 0; }
         }
 
-        static bool Prefix(string lobbyId, ulong opponentId, Action<ulong> inviteSendSuccess, Action inviteSendFail, Action inviteFriendCancel)
+        static bool Prefix(string lobbyId, ulong opponentId, Action<ulong> inviteSendSuccess, Action inviteSendFail, Action inviteFriendCancel, bool __runOriginal)
         {
+            // MelonLoader applies this patch twice, and the friend got two invitations.
+            if (!__runOriginal) return false;
+
             try
             {
                 ulong myId = GetMyId();
