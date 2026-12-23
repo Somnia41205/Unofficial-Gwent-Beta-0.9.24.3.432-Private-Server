@@ -139,20 +139,13 @@ def find_gwent():
     return next((path for path in GWENT_SEARCH_PATHS if validate_gwent_install(path)), None)
 
 
-# What the mod does when nobody else is searching (AiMatch.cs)
-AI_CHOICES = {
-    "offer": "Offer an AI opponent",
-    "always": "Always play against the AI",
-    "never": "Only play against people",
-}
-
-
 def write_login(cfg):
+    login = {"server": cfg["server_ip"], "username": cfg["username"], "user_id": str(cfg["user_id"])}
+    if "ai_opponents" in cfg:   # chosen in an older launcher; now it is a setting in the game
+        login["ai_opponents"] = cfg["ai_opponents"]
     os.makedirs(os.path.dirname(LOGIN_FILE), exist_ok=True)
     with open(LOGIN_FILE, "w", encoding="utf-8") as f:
-        json.dump({"server": cfg["server_ip"], "username": cfg["username"],
-                   "user_id": str(cfg["user_id"]),
-                   "ai_opponents": cfg.get("ai_opponents", "offer")}, f, indent=2)
+        json.dump(login, f, indent=2)
 
 
 class ServerError(Exception):
@@ -631,16 +624,6 @@ class GwentLauncher(tk.Tk):
         self.online_list = tk.Label(frame, text="", font=("Segoe UI", 9), fg=FG_DIM, bg=BG_DARK,
                                     justify="left")
         self.online_list.pack()
-        ai_row = tk.Frame(frame, bg=BG_DARK)
-        ai_row.pack(side="bottom", pady=(0, 6))
-        tk.Label(ai_row, text="If nobody is searching:", font=("Segoe UI", 9), fg=FG_DIM,
-                 bg=BG_DARK).pack(side="left", padx=(0, 6))
-        self.ai_var = tk.StringVar(value=AI_CHOICES[self.cfg.get("ai_opponents", "offer")])
-        ai_menu = tk.OptionMenu(ai_row, self.ai_var, *AI_CHOICES.values(), command=self.change_ai)
-        ai_menu.config(font=("Segoe UI", 9), bg=BG_INPUT, fg=FG_TEXT, activebackground=BG_CARD,
-                       activeforeground=FG_TEXT, relief="flat", highlightthickness=0)
-        ai_menu["menu"].config(font=("Segoe UI", 9), bg=BG_INPUT, fg=FG_TEXT)
-        ai_menu.pack(side="left")
         self.visible_var = tk.BooleanVar(value=self.cfg.get("show_online", True))
         tk.Checkbutton(frame, text="Show others when I'm online", variable=self.visible_var,
                        command=self.change_visibility, font=("Segoe UI", 8), fg=FG_DIM, bg=BG_DARK,
@@ -669,11 +652,6 @@ class GwentLauncher(tk.Tk):
             title.after(ONLINE_REFRESH_MS, self.refresh_online)
 
         self.in_background(lambda: ask_server(host, "/online"), done)
-
-    def change_ai(self, text):
-        """Takes effect the next time the game starts."""
-        self.cfg["ai_opponents"] = next(k for k, v in AI_CHOICES.items() if v == text)
-        save_config(self.cfg)
 
     def change_visibility(self):
         visible = self.visible_var.get()

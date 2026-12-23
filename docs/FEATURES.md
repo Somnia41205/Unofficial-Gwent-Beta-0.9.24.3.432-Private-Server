@@ -15,11 +15,15 @@ real matches against other people.
 
 - **Make an account** and sign in.
 - **Build decks** from your collection.
-- **Play against the AI** in practice matches and challenges.
+- **Play against the AI** in practice matches and challenges. In practice you can pick your
+  opponent, including twelve new ones with their own decks, and the difficulty: the original AI,
+  or a new one from Easy to Expert.
 - **Play online against other people** on the server through casual
   matchmaking — the main event.
 - **An AI opponent when nobody is around:** casual, ranked and the Arena offer one after 45
-  seconds, with the same rewards. The launcher can also make it the default or turn it off.
+  seconds, with the same rewards. On the match setup screen you can also choose to always play
+  against the AI, or never. These opponents have made-up player profiles and play as well as
+  people of their rank would.
 - **Ranked play:** a new season every month with the open beta's 21 ranks, themes and
   rewards, and a leaderboard with regions. You start each season with half your points.
   You meet players of your own rank first, then similar ranks, then the closest one.

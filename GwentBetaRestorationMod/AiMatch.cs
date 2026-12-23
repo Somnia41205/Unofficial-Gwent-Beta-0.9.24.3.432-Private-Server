@@ -24,17 +24,16 @@ namespace GwentBetaRestorationMod.Network
     /// <summary>
     /// An AI opponent when nobody else is searching, in casual, ranked and the Arena. The match
     /// runs locally like Practice, but its result goes to the server, which pays it like a match
-    /// against a person, and the results screen shows the XP and crown pages.
+    /// against a person, and the results screen shows the XP and crown pages. The AI poses as a
+    /// <see cref="FakePlayer"/> and plays as well as people of that rank would.
     ///
-    /// ai_opponents in login.json: "offer" (default: ask after ai_wait_seconds without an
-    /// opponent), "always" (don't search at all) or "never".
+    /// The player chooses on the match setup screen: "offer" (default: ask after ai_wait_seconds
+    /// without an opponent), "always" (don't search at all) or "never". The Arena follows it too.
     /// </summary>
     internal static class AiMatch
     {
-        /// <summary>Picks the opponent; null or a null result means a random Practice battle.</summary>
-        internal static Func<BattleDefinition> PickOpponent;
-
-        private static string _setting;
+        private static string _setting;                 // until the player has chosen
+        private static MelonPreferences_Entry<string> _choice;
         private static float _wait;
 
         private static float _searchingSince = -1f;     // < 0: not searching
@@ -50,6 +49,7 @@ namespace GwentBetaRestorationMod.Network
         internal static void Apply(HarmonyLib.Harmony harmony, string setting, int waitSeconds)
         {
             _setting = String.IsNullOrEmpty(setting) ? "offer" : setting;
+            _choice = MelonPreferences.CreateCategory("GwentBeta").CreateEntry("ai_opponents", "");
             _wait = waitSeconds > 0 ? waitSeconds : 45;
             Patch(harmony, typeof(BaseMatchmakingState), "OnUpdate", null, nameof(WhileMatchmaking));
             Patch(harmony, typeof(BaseMatchmakingState), "OnLeaveState", null, nameof(SearchLeft));
@@ -59,7 +59,8 @@ namespace GwentBetaRestorationMod.Network
             Patch(harmony, typeof(AppGameOutcomeState), "SetupOutcomeScreenForRegularGame", nameof(ShowRewardPages), null);
             Patch(harmony, typeof(AppArenaMatchmakingState), "OnMatchMakingCanceled", nameof(ArenaSearchCancelled), null);
             Patch(harmony, typeof(AppGameOutcomeState), "SetupOutcomeScreenForArena", null, nameof(FillArenaPage));
-            MelonLogger.Msg("[AiMatch] AI opponents: " + _setting + ", after " + _wait + " s.");
+            Patch(harmony, typeof(UIMatchSetupPanel), "InitializeAndShow", null, nameof(ShowChoice));
+            MelonLogger.Msg("[AiMatch] AI opponents: " + Setting + ", after " + _wait + " s.");
         }
 
         private static void Patch(HarmonyLib.Harmony harmony, Type type, string method, string prefix, string postfix)
@@ -67,6 +68,28 @@ namespace GwentBetaRestorationMod.Network
             harmony.Patch(AccessTools.Method(type, method),
                 prefix: prefix == null ? null : new HarmonyMethod(typeof(AiMatch), prefix),
                 postfix: postfix == null ? null : new HarmonyMethod(typeof(AiMatch), postfix));
+        }
+
+        private static string Setting { get { return String.IsNullOrEmpty(_choice.Value) ? _setting : _choice.Value; } }
+
+        private static void ShowChoice(UIMatchSetupPanel __instance, MatchSetupConfigData config)
+        {
+            MatchSetupMultiConfigData online = config as MatchSetupMultiConfigData;
+            if (online == null || !HasAi(online.GameType)) { DropList.Remove(__instance, "AiOpponent"); return; }
+            string[] values = { "offer", "always", "never" };
+            List<string> texts = new List<string> { "Ask after " + _wait + " seconds", "Always", "Never" };
+            try
+            {
+                new DropList(__instance, "AiOpponent", new Vector2(0f, -168f), 330f,
+                    () => "AI opponent: " + texts[Math.Max(0, Array.IndexOf(values, Setting))],
+                    () => new List<DropList.Group> { new DropList.Group { Items = texts } },
+                    picked =>
+                    {
+                        _choice.Value = values[picked];
+                        MelonPreferences.Save();
+                    });
+            }
+            catch (Exception e) { MelonLogger.Warning("[AiMatch] AI choice: " + e); }
         }
 
         private static bool HasAi(EGameType type)
@@ -86,10 +109,10 @@ namespace GwentBetaRestorationMod.Network
         private static void WhileMatchmaking(BaseMatchmakingState __instance)
         {
             bool arena = __instance.GameType == EGameType.arena;
-            // The Arena starts searching without a button we could catch, so there "always"
-            // takes the offer without asking.
-            bool dontAsk = arena && _setting == "always";
-            if (_setting != "offer" && !dontAsk || !HasAi(__instance.GameType)) return;
+            // The Arena starts searching without a button we could catch, so there "always" takes the
+            // offer without asking. The same if it is chosen while a search is running.
+            bool dontAsk = Setting == "always";
+            if (Setting != "offer" && !dontAsk || !HasAi(__instance.GameType)) return;
             if (__instance.CurrentState != BaseMatchmakingState.MatchmakingState.Searching)
             {
                 StopWaiting();      // found someone, or cancelled
@@ -105,7 +128,7 @@ namespace GwentBetaRestorationMod.Network
                 if (arena) Ask("/arena/opponent", answer => _opponentDeck = answer);
             }
             float searched = Time.realtimeSinceStartup - _searchingSince;
-            if (dontAsk && (_opponentDeck != null || searched > 5f))
+            if (dontAsk && (!arena || _opponentDeck != null || searched > 5f))
             {
                 _startWhenCancelled = true;
                 __instance.CancelMatchmaking();
@@ -170,7 +193,7 @@ namespace GwentBetaRestorationMod.Network
 
         private static bool StartPressed(AppMatchSetupState __instance)
         {
-            if (_setting != "always" || !HasAi(GameTypeOf(__instance))) return true;
+            if (Setting != "always" || !HasAi(GameTypeOf(__instance))) return true;
             Start(__instance);
             __instance.OnStartMatch.Invoke();
             return false;
@@ -200,13 +223,15 @@ namespace GwentBetaRestorationMod.Network
         /// <summary>arenaDeck: the player's; null for the deck selected in the collection.</summary>
         private static void CreateBattle(EGameType mode, BattleDeck arenaDeck)
         {
-            BattleDefinition source = PickOpponent != null ? PickOpponent() : null;
-            if (source == null) source = ASingleton<BattleDefinitionHolder>.Instance.GetRandomPracticeBattle();
+            BattleDefinition source = ASingleton<BattleDefinitionHolder>.Instance.GetRandomPracticeBattle();
             // A copy: the setters below write into the definition itself, and Practice shares it.
             BattleDefinition battle = UnityEngine.Object.Instantiate(source);
+            battle.TopPlayer = null;                                        // it would replace the opponent set here
             battle.Settings.StartingPlayer = EStartingPlayer.CoinToss;      // in Practice the AI always starts
+            FakePlayer opponent = FakePlayer.Meet(mode, MyRank(), new System.Random());
             BattleDefinitionFactory players = BattleDefinitionFactory.Create(battle)
-                .SetPlayerInfoGOG(EPlayerId.P1).SetVanityCurrent(EPlayerId.P1);
+                .SetPlayerInfoGOG(EPlayerId.P1).SetVanityCurrent(EPlayerId.P1)
+                .SetPlayerInfo(EPlayerId.P2, opponent.Info).SetDeck(EPlayerId.P2, opponent.Deck);
             if (arenaDeck == null)
             {
                 players.SetDeckCurrent(EPlayerId.P1);
@@ -215,19 +240,21 @@ namespace GwentBetaRestorationMod.Network
             {
                 battle.InitializeBattleProperties(BattleDefinition.EBattleType.Arena);
                 players.SetDeck(EPlayerId.P1, arenaDeck);
-                if (_opponentDeck != null)
-                {
-                    battle.TopPlayer = UnityEngine.Object.Instantiate(source.TopPlayer);
-                    battle.TopPlayer.Deck = null;       // it would replace the one set here
-                    players.SetDeck(EPlayerId.P2, JsonConvert.DeserializeObject<BattleDeck>(_opponentDeck));
-                }
+                if (_opponentDeck != null) players.SetDeck(EPlayerId.P2, JsonConvert.DeserializeObject<BattleDeck>(_opponentDeck));
             }
 
+            SmartAIMatches.SetNext(opponent.Level, opponent.Chatty, opponent.Friendly);
             _battle = BattleSetupFactory.Create(EGameplaySetupMode.SinglePlayer, battle);
             _mode = mode.ToString();
             _gameId = (ulong)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
             ASingleton<GwentApp>.Instance.SetBattle(_battle);
-            MelonLogger.Msg("[AiMatch] starting " + _mode + " match " + _gameId + " against " + source.name + ".");
+            MelonLogger.Msg("[AiMatch] starting " + _mode + " match " + _gameId + " against " + opponent.Info.Name + ", rank " + opponent.Rank + ".");
+        }
+
+        private static int MyRank()
+        {
+            ProfileManager profile = Singleton<ProfileManager>.Instance;
+            return profile.IsUserInCurrentSeason && profile.CurrentSeasonUserRank != null ? profile.CurrentSeasonUserRank.RankNumber : 0;
         }
 
         private static bool IsOurs(AppGameOutcomeState outcome)
