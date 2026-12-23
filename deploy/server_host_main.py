@@ -188,6 +188,46 @@ def open_firewall():
             print(f"[host] firewall: error opening {port}: {e}")
 
 
+def end_children_with_us():
+    """Windows ends everything this process starts as soon as it is gone itself, also
+    after a crash or when it is ended in the Task Manager."""
+    if os.name != "nt":
+        return
+    from ctypes import wintypes as w
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.restype = w.HANDLE
+    k32.CreateJobObjectW.argtypes = [w.LPVOID, w.LPCWSTR]
+    k32.SetInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD]
+    k32.GetCurrentProcess.restype = w.HANDLE
+    k32.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
+
+    class Limits(ctypes.Structure):     # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [("times", ctypes.c_int64 * 2), ("flags", w.DWORD), ("working_set", ctypes.c_size_t * 2),
+                    ("active_processes", w.DWORD), ("affinity", ctypes.c_size_t), ("classes", w.DWORD * 2),
+                    ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+
+    limits = Limits(flags=0x2000)       # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    # The handle stays open on purpose: Windows closes it when this process ends.
+    job = k32.CreateJobObjectW(None, None)
+    if not (k32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+            and k32.AssignProcessToJobObject(job, k32.GetCurrentProcess())):
+        print(f"[host] WARN: no job object (error {ctypes.get_last_error()})")
+
+
+def end_process(proc):
+    """End a process with its own children (nginx has a worker) and wait until it is gone.
+    Until then it keeps files open in the folder the exe has to delete."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+    else:
+        proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
 def orchestrate(stop_event=None):
     # Ensure our prints reach the (possibly redirected) log promptly.
     try:
@@ -222,7 +262,7 @@ def orchestrate(stop_event=None):
     else:
         print("[host] firewall unchanged: run once as administrator to let friends connect.")
 
-    procs, nginx_proc, nginx_path = [], None, None
+    procs, nginx_proc = [], None
     try:
         for role in ("server", "broker", "relay"):
             print(f"[host] starting {role} ...")
@@ -281,8 +321,9 @@ def orchestrate(stop_event=None):
             pass
 
         while True:
-            time.sleep(1)
-            if stop_event is not None and stop_event.is_set():
+            if stop_event is None:
+                time.sleep(1)
+            elif stop_event.wait(1):
                 print("[host] stop requested.")
                 break
             for name, p in procs:
@@ -292,27 +333,9 @@ def orchestrate(stop_event=None):
     except KeyboardInterrupt:
         print("\n[host] stopping...")
     finally:
-        if nginx_proc is not None and nginx_path:
-            try:
-                subprocess.run([nginx_path, "-p", os.path.dirname(nginx_path), "-s", "quit"], timeout=10)
-            except Exception:
-                try:
-                    nginx_proc.terminate()
-                except Exception:
-                    pass
-        for _, p in procs:
-            try:
-                p.terminate()
-            except Exception:
-                pass
-        for _, p in procs:
-            try:
-                p.wait(timeout=5)
-            except Exception:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
+        for p in [nginx_proc, *(p for _, p in procs)]:
+            if p is not None:
+                end_process(p)
         print("[host] stopped.")
 
 
@@ -347,6 +370,7 @@ def main():
             sys.exit("ERROR: --role needs a value (server|broker|relay)")
         run_role(role)
         return
+    end_children_with_us()
     orchestrate()
 
 

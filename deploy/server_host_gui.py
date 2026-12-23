@@ -199,7 +199,8 @@ class HostGUI(tk.Tk):
             self.after(0, lambda: self.start_btn.config(text="Stop Server", state="normal"))
             self.after(0, lambda: setattr(self, "running", True))
             self.after(400, self.iconify)  # minimize once up
-            _host.orchestrate(self.stop_event)  # blocks until stop_event set
+            _host.orchestrate(self.stop_event)  # blocks until everything has stopped
+            self.after(0, self._stopped)
         except SystemExit as e:
             self.after(0, lambda: self.set_status("Setup failed: " + str(e) +
                                                   " (see " + LOG_PATH + ")", ERROR_FG))
@@ -220,26 +221,33 @@ class HostGUI(tk.Tk):
     def stop(self):
         self.set_status("Stopping...", FG_TEXT)
         self.start_btn.config(state="disabled")
-        self.stop_event.set()  # orchestrate() sees this, tears down nginx + children
-        # Give teardown a moment, then reset the UI.
-        def _finish():
-            self.running = False
-            self.stop_event = threading.Event()
-            self.start_btn.config(text="Start Server", state="normal")
+        self.stop_event.set()  # orchestrate() sees this and ends nginx and the children
+
+    def _stopped(self):
+        """The server is gone, because of Stop or because a part of it ended by itself."""
+        asked = self.stop_event.is_set()
+        self.running = False
+        self.stop_event = threading.Event()
+        self.start_btn.config(text="Start Server", state="normal")
+        if asked:
             self.set_status("Stopped.", FG_DIM)
-        self.after(2500, _finish)
+        else:
+            self.set_status("The server stopped by itself. See " + LOG_PATH, ERROR_FG)
 
     def on_close(self):
-        # Signal teardown so nginx gets `-s quit` and children are terminated.
-        try:
-            self.stop_event.set()
-        except Exception:
-            pass
-        time.sleep(1.5)
-        try:
-            self.destroy()
-        finally:
-            os._exit(0)  # belt-and-suspenders: no lingering children
+        """Close the window once the server has stopped, at the latest after 15 seconds."""
+        self.protocol("WM_DELETE_WINDOW", lambda: None)
+        self.start_btn.config(state="disabled")
+        self.set_status("Stopping...", FG_TEXT)
+        self.stop_event.set()
+        deadline = time.monotonic() + 15
+
+        def wait():
+            if self.host_thread and self.host_thread.is_alive() and time.monotonic() < deadline:
+                self.after(100, wait)
+            else:
+                os._exit(0)
+        wait()
 
 
 def main():
@@ -257,6 +265,7 @@ def main():
     if "--setup" in sys.argv:
         _host.run_setup()
         return
+    _host.end_children_with_us()
     HostGUI().mainloop()
 
 
