@@ -664,6 +664,7 @@ def send_match_notifications(result, target_user_id=None):
     else:
         ctx = {"game_id": int(result.get("game_id", 0) or 0)}
 
+    season = result.get("season")   # ranked matches only
     packs = [
         ("profile_progress_reward", result.get("level_goods") or NO_GOODS),
         ("tier_progress_reward",    result.get("tier_goods")  or NO_GOODS),
@@ -673,7 +674,21 @@ def send_match_notifications(result, target_user_id=None):
         packs.append(("accomplishment_activated",
                       {kind: result.get(kind) or [] for kind in NO_GOODS}))
 
+    if season:
+        packs.append(("season_progress_reward", result["rank_goods"]))
+
     notifications = [_promise(ctx, tag, goods) for tag, goods in packs]
+    if season:
+        notifications.append({
+            "type": "season_progress",
+            "context": ctx,
+            "payload": {
+                "season_id":         season["season_id"],
+                "is_returning_user": False,
+                "score_change":      {"from": season["score_from"], "to": season["score_to"]},
+                "rank_change":       {"from": season["rank_from"],  "to": season["rank_to"]},
+            },
+        })
     notifications.append({
         "type": "profile_progress",
         "context": ctx,
@@ -690,6 +705,25 @@ def send_match_notifications(result, target_user_id=None):
     for tag, goods in packs:
         notifications += _goods_added(ctx, tag, goods, totals)
 
+    _push_all(notifications, target_user_id)
+
+
+def send_season_notifications(payload, target_user_id):
+    """A player joined a season (rewards for the ranks they start with) or one of
+    their seasons ended (their result and its rewards)."""
+    ended = payload["type"] == "season_end"
+    ctx   = {"season_id": payload["season_id"]}
+    tag   = "season_ended_reward" if ended else "season_progress_reward"
+    goods = payload["goods"]
+    notifications = [_promise(ctx, tag, goods)]
+    if ended:
+        notifications.append({"type": "season_ended", "context": ctx,
+                              "payload": {"season_id": payload["season_id"], "user": payload["user"]}})
+    notifications += _goods_added(ctx, tag, goods, payload.get("currency_totals") or {})
+    _push_all(notifications, target_user_id)
+
+
+def _push_all(notifications, target_user_id):
     # The native Galaxy SDK occasionally drops pushes if they arrive while it
     # is still settling its subscription state. A small lead-in delay plus a
     # generous gap between frames makes dispatch deterministic in practice.
@@ -783,6 +817,13 @@ def notification_trigger_server():
                 print(f"[BROKER] Trigger good_game target={target_uid}: {payload}")
                 threading.Thread(
                     target=push_good_game_notifications,
+                    args=(payload, target_uid),
+                    daemon=True,
+                ).start()
+            elif notif_type in ("season_join", "season_end"):
+                print(f"[BROKER] Trigger {notif_type} target={target_uid}: {payload}")
+                threading.Thread(
+                    target=send_season_notifications,
                     args=(payload, target_uid),
                     daemon=True,
                 ).start()

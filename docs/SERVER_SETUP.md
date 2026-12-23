@@ -64,7 +64,7 @@ generated — both are required:
 
 ```bash
 scp setup_server.sh \
-    server.py broker.py relay.py db.py \
+    server.py broker.py relay.py db.py seasons.py \
     rewards.json nginx-gwent.conf \
     ubuntu@<YOUR_PUBLIC_IP>:~
 scp -r static Data_definitions ubuntu@<YOUR_PUBLIC_IP>:~
@@ -88,7 +88,7 @@ the firewall ports, writes the nginx config, and creates the `systemd`
 services. Then put the files in place and start everything:
 
 ```bash
-sudo cp server.py broker.py relay.py db.py \
+sudo cp server.py broker.py relay.py db.py seasons.py \
         rewards.json /opt/gwent-server/
 sudo cp -r static Data_definitions /opt/gwent-server/
 sudo chown -R gwent:gwent /opt/gwent-server
@@ -151,6 +151,20 @@ sqlite3 /opt/gwent-server/data/gwent.db \
 ```
 
 ---
+
+## Settings
+
+Create `settings.json` in the server's data folder to change a rule. It works at
+once, without a restart, and players need no update. In the Windows host program
+it's a checkbox.
+
+```json
+{ "ranked_ai": false }
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ranked_ai` | `true` | Ranked matches against the AI change your points. With `false` they only give the usual rewards. |
 
 ## If something's wrong
 

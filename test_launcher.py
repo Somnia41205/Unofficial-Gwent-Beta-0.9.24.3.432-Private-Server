@@ -203,7 +203,7 @@ class Server(unittest.TestCase):
         launcher.write_login({"server_ip": "h", "username": "N", "user_id": 5})
         self.assertTrue(launcher.LOGIN_FILE.startswith(_tmp.name))
         with open(launcher.LOGIN_FILE) as f:
-            self.assertEqual(json.load(f), {"server": "h", "username": "N", "user_id": "5"})
+            self.assertEqual(json.load(f), {"server": "h", "username": "N", "user_id": "5", "ai_opponents": "offer"})
 
 
 class Update(unittest.TestCase):

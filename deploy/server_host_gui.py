@@ -15,6 +15,7 @@ output is written to a log file (shown in the status line) for debugging.
 This is the GUI front-end; server_host_main.py remains the console/role entry.
 """
 
+import json
 import os
 import sys
 import socket
@@ -41,6 +42,15 @@ BTN_BG = "#c9a84c"; BTN_FG = "#1a1a2e"
 ERROR_FG = "#ff6b6b"; SUCCESS_FG = "#51cf66"
 
 LOG_PATH = os.path.join(HERE, "server_host.log")
+SETTINGS_PATH = os.path.join(HERE, "data", "settings.json")   # read by server.py
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_PATH, encoding="utf-8-sig") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
 
 
 def detect_lan_ip():
@@ -72,7 +82,6 @@ class HostGUI(tk.Tk):
         super().__init__()
         self.title("Gwent Private Server Host")
         self.configure(bg=BG_DARK)
-        self.geometry("520x340")
         self.resizable(False, False)
 
         self.running = False
@@ -108,6 +117,12 @@ class HostGUI(tk.Tk):
         tk.Button(row2, text="Copy", font=("Segoe UI", 9), bg=BG_CARD, fg=FG_TEXT,
                   relief="flat", command=self.copy_ip).pack(side="right", ipady=2, ipadx=8)
 
+        self.ranked_ai = tk.BooleanVar(value=load_settings().get("ranked_ai", True))
+        tk.Checkbutton(self, text="Ranked matches against the AI change your rank", variable=self.ranked_ai,
+                       command=self.save_settings, font=("Segoe UI", 9), bg=BG_DARK, fg=FG_TEXT,
+                       selectcolor=BG_INPUT, activebackground=BG_DARK, activeforeground=FG_TEXT
+                       ).pack(anchor="w", padx=16, pady=(8, 0))
+
         # Start/Stop
         self.start_btn = tk.Button(self, text="Start Server", font=("Segoe UI", 11, "bold"),
                                    bg=BTN_BG, fg=BTN_FG, relief="flat", command=self.toggle)
@@ -117,9 +132,19 @@ class HostGUI(tk.Tk):
                                fg=FG_DIM, bg=BG_DARK, wraplength=480, justify="center")
         self.status.pack(pady=(2, 8))
 
+        # As high as the contents, plus two more lines for a long status.
+        self.update_idletasks()
+        self.geometry("520x%d" % (self.winfo_reqheight() + 2 * self.status.winfo_reqheight()))
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
     # -- UI helpers --
+    def save_settings(self):
+        """Works at once, also while the server is running."""
+        settings = {**load_settings(), "ranked_ai": self.ranked_ai.get()}
+        os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2)
+
     def browse(self):
         d = filedialog.askdirectory(title="Select your Gwent install folder")
         if d:

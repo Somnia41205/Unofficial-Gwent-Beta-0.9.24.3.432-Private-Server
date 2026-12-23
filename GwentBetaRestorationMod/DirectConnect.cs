@@ -35,6 +35,8 @@ namespace GwentBetaRestorationMod.Network
             public string server { get; set; }
             public string username { get; set; }
             public string user_id { get; set; }
+            public string ai_opponents { get; set; }    // see AiMatch
+            public int ai_wait_seconds { get; set; }
         }
 
         private static Login _login;
@@ -42,6 +44,10 @@ namespace GwentBetaRestorationMod.Network
 
         /// <summary>Host for the mod's own requests; the old launcher proxies them locally.</summary>
         internal static string ServerHost { get { return _login != null ? _login.server : "127.0.0.1"; } }
+
+        /// <summary>For the mod's own requests to server.py; only valid with a login.json.</summary>
+        internal static string WebAddress { get { return "http://" + _login.server + ":" + WebPort; } }
+        internal static string UserId { get { return _login.user_id; } }
 
         // Patched by hand and not with [HarmonyPatch]: MelonLoader applies attribute patches a
         // second time, which would sign in twice.
@@ -76,6 +82,7 @@ namespace GwentBetaRestorationMod.Network
                     prefix: new HarmonyMethod(typeof(DirectConnect), nameof(SignInWithOurAccount)));
                 harmony.Patch(AccessTools.Method(typeof(MasterServiceSettings), "LoadSettingsFromFile"),
                     postfix: new HarmonyMethod(typeof(DirectConnect), nameof(UseOurServices)));
+                AiMatch.Apply(harmony, login.ai_opponents, login.ai_wait_seconds);
                 MelonLogger.Msg("[DirectConnect] connecting to " + login.server + " as " + login.username + ".");
             }
             catch (Exception e)
@@ -132,7 +139,7 @@ namespace GwentBetaRestorationMod.Network
                 if (field.FieldType != typeof(string) || !field.Name.EndsWith("ServiceAddress")) continue;
                 string address = (string)field.GetValue(__instance);
                 if (String.IsNullOrEmpty(address) || !address.StartsWith("https://")) continue;
-                field.SetValue(__instance, "http://" + _login.server + ":" + WebPort + "/host/" +
+                field.SetValue(__instance, WebAddress + "/host/" +
                                            address.Substring("https://".Length));
             }
         }

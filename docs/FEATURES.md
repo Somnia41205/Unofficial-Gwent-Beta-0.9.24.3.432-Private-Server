@@ -18,6 +18,10 @@ real matches against other people.
 - **Play against the AI** in practice matches and challenges.
 - **Play online against other people** on the server through casual
   matchmaking — the main event.
+- **An AI opponent when nobody is around:** casual and ranked offer one after 45 seconds,
+  with the same rewards. The launcher can also make it the default or turn it off.
+- **Ranked play:** a new season every month with the open beta's 21 ranks, themes and
+  rewards, and a leaderboard. You start each season with half your points.
 - **Buy and open kegs** to expand your collection.
 - **Buy meteorite powder** with ore.
 - **See who is online** in the launcher, and hide yourself if you like.

@@ -2029,6 +2029,37 @@ namespace GwentBetaRestorationMod
     }
 
     // ---------------------------------------------------------------
+    // Patch: story avatars (49xxx and a few others) have no taunt icons.
+    // The taunt selector crashed on them at the start of a match, before
+    // either player's portrait, name and title was put on the board.
+    // ---------------------------------------------------------------
+    [HarmonyPatch(typeof(GwentUnity.Vanity.PlayerGameVanityResourcesManager), "LoadVanityData")]
+    public static class Patch_LoadVanityData_TauntIcons
+    {
+        static void Postfix(GwentUnity.Vanity.PlayerVanityResources __result)
+        {
+            GwentUnity.Vanity.AvatarDefinition avatar = __result.AvatarDefinition;
+            if (avatar == null) return;
+            if (avatar.AvatarTauntSelectorIcon == null) avatar.AvatarTauntSelectorIcon = avatar.AvatarIcon;
+            if (avatar.AvatarTauntSelectorTimerIcon == null) avatar.AvatarTauntSelectorTimerIcon = avatar.AvatarIcon;
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Patch: ranked play is open from level 1 instead of 10. That took
+    // about 48 wins, also for accounts that start with every card.
+    // ---------------------------------------------------------------
+    [HarmonyPatch(typeof(RankManager), "RequiredRankLevel", MethodType.Getter)]
+    public static class Patch_RankManager_RequiredRankLevel
+    {
+        static bool Prefix(ref int __result)
+        {
+            __result = 1;
+            return false;
+        }
+    }
+
+    // ---------------------------------------------------------------
     // Patch: "Play with Friend" button (main menu) opens the social
     // panel instead of trying to show the GOG overlay invite dialog,
     // which is unavailable and stalls the game.

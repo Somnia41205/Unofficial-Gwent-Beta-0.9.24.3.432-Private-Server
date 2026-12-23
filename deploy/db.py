@@ -87,8 +87,28 @@ def init_db():
             date        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY (game_id, user_id)
         );
+
+        -- One row per player and ranked season they joined. `end_goods` is what the
+        -- season's end paid (JSON), NULL until then; `announced`: the player saw it.
+        CREATE TABLE IF NOT EXISTS rankings (
+            season      INTEGER NOT NULL,
+            user_id     INTEGER NOT NULL,
+            points      INTEGER NOT NULL,
+            rank        INTEGER NOT NULL,
+            wins        INTEGER NOT NULL DEFAULT 0,
+            losses      INTEGER NOT NULL DEFAULT 0,
+            draws       INTEGER NOT NULL DEFAULT 0,
+            end_goods   TEXT,
+            announced   INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (season, user_id)
+        );
     """)
     conn.commit()
+
+
+def rollback():
+    """Drop what this thread changed without committing, e.g. after an error."""
+    _get_conn().rollback()
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +256,54 @@ def record_match(game_id, user_id, mode, source, won, rounds_won):
         conn.rollback()   # nothing to save, so end the transaction here
         return False
     return True
+
+
+# ---------------------------------------------------------------------------
+# Ranked seasons
+# ---------------------------------------------------------------------------
+
+def get_rankings(user_id):
+    """The player's row of every season they joined, newest first."""
+    return [dict(r) for r in _get_conn().execute(
+        "SELECT * FROM rankings WHERE user_id=? ORDER BY season DESC", (int(user_id),))]
+
+
+def save_ranking(row):
+    """Insert or replace a row. Like record_match(), it does NOT commit: the
+    save_data() with the rewards that belong to it does."""
+    columns = ("season", "user_id", "points", "rank", "wins", "losses", "draws", "end_goods", "announced")
+    _get_conn().execute(
+        f"INSERT OR REPLACE INTO rankings ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
+        [row.get(c, 0) if c != "end_goods" else row.get(c) for c in columns])
+
+
+def leaderboard(season):
+    """Everybody who played a ranked match in the season, best first, with their
+    name and position. Equal points share a position."""
+    rows = [dict(r) for r in _get_conn().execute(
+        """SELECT r.*, u.username FROM rankings r JOIN users u ON u.id = r.user_id
+           WHERE season=? AND wins + losses + draws > 0
+           ORDER BY points DESC, wins DESC, username""", (int(season),))]
+    for i, row in enumerate(rows):
+        tied = i and row["points"] == rows[i - 1]["points"]
+        row["position"] = rows[i - 1]["position"] if tied else i + 1
+    return rows
+
+
+def unpaid_rankings(before_season):
+    return [dict(r) for r in _get_conn().execute(
+        "SELECT * FROM rankings WHERE season < ? AND end_goods IS NULL", (int(before_season),))]
+
+
+def unannounced_rankings():
+    return [dict(r) for r in _get_conn().execute(
+        "SELECT * FROM rankings WHERE end_goods IS NOT NULL AND announced = 0 ORDER BY season")]
+
+
+def set_announced(season, user_id):
+    conn = _get_conn()
+    conn.execute("UPDATE rankings SET announced=1 WHERE season=? AND user_id=?", (int(season), int(user_id)))
+    conn.commit()
 
 
 # ---------------------------------------------------------------------------

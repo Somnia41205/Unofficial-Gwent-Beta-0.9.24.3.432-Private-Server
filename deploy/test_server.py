@@ -14,8 +14,10 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -38,7 +40,13 @@ def _ore(n):
     return {"currencies": [{"id": 1, "amount": n}]}
 
 
+
 REWARDS = [
+    # two seasons: only the newest counts
+    *[_reward("rank_up", {"season_id": s, "rank_id": str(r)}, [(1, _ore(ore))])
+      for s, ore in (("5", 999), ("6", 7)) for r in range(2, 22)],
+    *[_reward("season_end", {"season_id": "6", "rank_id": str(r)},
+              [(1, {"item_definitions": [{"id": 1}, {"id": 30150}], **_ore(10)})]) for r in range(2, 22)],
     _reward("level_up", {"level": 1}, [(1, {})]),
     _reward("level_up", {"level": 2}, [(1, {"item_definitions": [{"id": 1}]})]),
     _reward("level_up", {"level": 3}, [(1, {"cards": [{"amount": 1, "card_rarity": "Legendary", "premium": True}]})]),
@@ -53,6 +61,7 @@ with open(os.path.join(_tmp.name, "rewards.json"), "w", encoding="utf-8-sig") as
 
 import broker  # noqa: E402
 import db  # noqa: E402
+import seasons  # noqa: E402
 import server  # noqa: E402
 
 server._card_pool = {1: [101], 2: [202], 4: [404], 8: [808, 202572]}
@@ -184,6 +193,20 @@ class Matches(Base):
         # totals 2, 4 small; 6 tier 1; 8..16 small; 18 tier 2
         self.assertEqual([b - a for a, b in zip(ore, ore[1:])], [15, 15, 100, 15, 15, 15, 15, 15, 75])
 
+    def test_ai_match_pays_like_any_other(self):
+        self.finish(900, rounds=1, won=False)
+        url = f"{DIRECT}/users/{self.uid + 1}/ai_matches"
+        body = {"game_id": 901, "mode": "quick", "won": False, "rounds_won": 1}
+        self.assertEqual(call(url, body), (200, {"status": "ok"}))
+        self.assertEqual(call(url, body), (200, {"status": "duplicate"}))
+        keep = ("experience", "crown_pieces_today", "wins_today", "currencies")
+        self.assertEqual(*[{k: self.data(u)[k] for k in keep} for u in (self.uid, self.uid + 1)])
+        self.assertEqual((len(sent), sent[1]["game_id"], sent[1]["target_user_id"]), (2, 901, str(self.uid + 1)))
+        row = sqlite3.connect(db.DB_PATH).execute(
+            "SELECT mode, source, won, rounds_won FROM matches WHERE user_id=?", (self.uid + 1,)).fetchall()
+        self.assertEqual(row, [("quick", "client", 0, 1)])
+        self.assertEqual(call(f"{GAME}/users/{self.uid + 1}/opponents")[1]["items"], [])
+
     def test_crowns_stop_at_the_daily_maximum(self):
         self.set(crown_pieces_today=66, crown_pieces_date=time.strftime("%Y-%m-%d", time.gmtime()))
         self.finish(620)
@@ -259,6 +282,194 @@ class Queues(Base):
         self.assertNotIn(str(self.uid), str(call(DIRECT + "/online")[1]["players"][0]["status"]))
 
 
+class Ranked(Base):
+    def setUp(self):
+        super().setUp()
+        con = sqlite3.connect(db.DB_PATH)
+        con.execute("DELETE FROM rankings")
+        con.commit()
+        con.close()
+        server._rank_ready.clear()
+        server._last_seen.clear()
+        self.now = 202612
+        patch = unittest.mock.patch.object(server, "current_season", lambda: self.now)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def join(self, uid=None):
+        return call(f"{DIRECT}/seasons/{self.now}/leaderboards/all_platforms/users", {}, uid=uid or self.uid)
+
+    def play(self, game_id, rounds=2, won=True, uid=None):
+        uid = uid or self.uid
+        return call(f"{DIRECT}/users/{uid}/ai_matches",
+                    {"game_id": game_id, "mode": "ranked", "won": won, "rounds_won": rounds})
+
+    def row(self, uid=None):
+        return db.get_rankings(uid or self.uid)[0]
+
+    def points(self, value, uid=None, rank=None):
+        db.save_ranking({**self.row(uid), "points": value, "rank": rank or seasons.rank_for(value)})
+        db.save_data(self.data(uid), uid or self.uid)   # commits
+
+    def test_calendar(self):
+        at = lambda *a: seasons.season_at(datetime(*a, tzinfo=timezone.utc))
+        self.assertEqual([at(2026, 12, 23), at(2027, 1, 1, 8, 59), at(2027, 1, 1, 9), at(2027, 1, 31)],
+                         [202612, 202612, 202701, 202701])
+        self.assertEqual([seasons.shift(202612, n) for n in (-12, -1, 1, 13)], [202512, 202611, 202701, 202801])
+        d = seasons.describe(202612)
+        self.assertEqual((d["name"], d["date_starts"], d["date_ends"]),
+                         ("Season of the Wild Hunt", "2026-12-01T09:00:00+00:00", "2027-01-01T09:00:00+00:00"))
+        self.assertEqual((len(d["ranks"]), d["ranks"][1], d["ranks"][20]["score_from"]),
+                         (21, {"id": 2, "name": "2", "score_from": 300, "score_to": 399}, 4200))
+        self.assertEqual([seasons.rank_for(p) for p in (0, 299, 300, 4199, 4200, 9999)], [1, 1, 2, 20, 21, 21])
+
+    def test_rewards_of_a_season(self):
+        items = call(DIRECT + "/rewards")[1]["items"]
+        mine = [r for r in items if r["event_params"] and dict(r["event_params"] or {}).get("season_id") == "202612"]
+        self.assertEqual(len(mine), 20 + 20 + 3)
+        ids = lambda r: [d["id"] for d in r["rewards"]["options"][0]["rewards"]["item_definitions"]]
+        end = {r["event_params"]["rank_id"]: ids(r) for r in mine if r["event_type"] == "season_end"}
+        self.assertEqual((end["9"], end["10"], end["15"], end["20"]),
+                         ([1, 30150], [1, 30130, 20130], [1, 30131, 20131, 40131], [1, 30132, 20132]))
+        top = {(r["event_params"]["position_from"], r["event_params"]["position_to"]): ids(r)
+               for r in mine if r["event_type"] == "season_end_elite_vanity"}
+        self.assertEqual(top, {(4, 10): [30133, 20133], (2, 3): [30134, 20134], (1, 1): [30135, 20135]})
+        self.assertFalse([r for r in items if dict(r["event_params"] or {}).get("season_id") in ("5", "6")])
+        known = {v["id"] for v in server.VANITY_ITEMS}
+        self.assertEqual(seasons.ranked_items() - known, set())
+
+    def test_join_play_and_leaderboard(self):
+        self.assertEqual(call(f"{DIRECT}/users/{self.uid}/seasons?season_ids=202612")[1]["items"], [])
+        code, r = self.join()
+        self.assertEqual((code, r["score"], r["rank_id"], r["leaderboard"]), (201, 0, 1, "all_platforms"))
+        self.assertEqual((sent[0]["type"], sent[0]["goods"]), ("season_join", server.NO_GOODS))
+        self.points(290)
+        self.play(1)                         # 340: rank 2
+        self.assertEqual(sent[1]["season"], {"season_id": 202612, "score_from": 290, "score_to": 340,
+                                             "rank_from": 1, "rank_to": 2})
+        self.assertEqual(sent[1]["rank_goods"]["currencies"], [{"id": 1, "amount": 7}])
+        self.play(1)                         # reported twice
+        for i in (2, 3, 4):
+            self.play(i, rounds=1, won=False)
+        self.play(5, rounds=2, won=False)    # a draw
+        row = self.row()
+        self.assertEqual((row["points"], row["rank"], row["wins"], row["losses"], row["draws"]), (190, 2, 1, 3, 1))
+        self.join(self.uid + 1)              # joined, but has not played
+        self.play(6, uid=self.uid + 1)
+        self.points(5000, self.uid + 1)
+        board = call(f"{DIRECT}/seasons/202612/leaderboards/all_platforms/users?limit=1&page=2")[1]
+        self.assertEqual((board["total_count"], board["items"][0]["username"], board["items"][0]["position"]),
+                         (2, f"p{self.uid}", "2"))
+        self.assertEqual(call(f"{DIRECT}/seasons/202612/users/{self.uid + 1}")[1]["position"], "1")
+        self.assertEqual(call(f"{DIRECT}/seasons/202612/users/1")[0], 404)
+        public = call(f"{DIRECT}/host/seawolf-rankings.gog.com/users/{self.uid}/public")[1]
+        self.assertEqual(public["current_season"], {"rank_id": 2, "season_id": 202612})
+
+    def test_points_never_below_zero_and_casual_does_not_count(self):
+        self.join()
+        self.play(10, rounds=0, won=False)
+        self.finish(11)
+        self.assertEqual((self.row()["points"], self.row()["wins"], self.row()["losses"]), (0, 0, 1))
+
+    def test_points_depend_on_the_opponent(self):
+        change = seasons.points_change
+        self.assertEqual([change("win", 1000), change("loss", 1000), change("draw", 1000, 0)], [50, -50, 0])
+        self.assertEqual([change("win", 1000, o) for o in (0, 500, 1000, 1500, 2000, 9000)], [30, 40, 50, 60, 70, 70])
+        self.assertEqual([change("loss", 1000, o) for o in (0, 500, 1000, 1500, 9000)], [-70, -60, -50, -40, -30])
+
+    def test_ranked_match_between_two_people(self):
+        for u, points in ((self.uid, 1000), (self.uid + 1, 1500)):
+            self.join(u)
+            self.points(points, u)
+            call(GAME + "/tickets", {"type": "ranked"}, uid=u)
+        game = int(time.time())
+        self.finish(game)
+        self.finish(game, rounds=0, won=False, uid=self.uid + 1)
+        self.assertEqual((self.row()["points"], self.row(self.uid + 1)["points"]), (1060, 1440))
+
+    def test_ai_matches_can_be_switched_off(self):
+        def settings(text):
+            with open(os.path.join(_tmp.name, "settings.json"), "w") as f:
+                f.write(text)
+        self.addCleanup(lambda: os.remove(os.path.join(_tmp.name, "settings.json")))
+        self.join()
+        self.assertEqual(call(DIRECT + "/settings")[1], {"ranked_ai": True})
+        self.play(40)
+        settings('{"ranked_ai": false}')
+        self.assertEqual(call(DIRECT + "/settings")[1], {"ranked_ai": False})
+        xp = self.data()["experience"]
+        self.play(41)
+        self.assertEqual((self.row()["points"], self.row()["wins"], self.data()["experience"] - xp), (50, 1, 150))
+        self.assertEqual((sent[-1]["season"]["score_from"], sent[-1]["season"]["score_to"]), (50, 50))
+        call(GAME + "/tickets", {"type": "ranked"}, uid=self.uid)       # people still count
+        call(GAME + "/tickets", {"type": "ranked"}, uid=self.uid + 1)
+        self.finish(int(time.time()))
+        self.assertEqual(self.row()["points"], 100)
+        settings("{oops")
+        self.play(42)
+        self.assertEqual(self.row()["points"], 150)
+
+    def test_season_end_pays_once_and_the_next_starts_with_half(self):
+        self.set(ranked_items=[])
+        for u, points in ((self.uid, 1550), (self.uid + 1, 90)):
+            self.join(u)
+            self.play(20, uid=u)
+            self.points(points, u)
+        self.points(1200, rank=10)           # lost points again, but was rank 10
+        ore, kegs = self.amount(1), self.data()["inventory"].get("1", 0)
+        server.settle_seasons()
+        self.assertEqual(self.amount(1), ore)           # still running
+        self.now = 202701
+        for _ in range(2):
+            server.settle_seasons()
+        self.assertEqual((self.amount(1) - ore, self.data()["inventory"]["1"] - kegs), (90, 9))
+        self.assertEqual(sorted(i for i in self.data()["ranked_items"] if i not in (20150, 30150)),
+                         [20130, 20133, 20134, 20135, 30130, 30133, 30134, 30135])
+        self.assertNotIn(30131, {i["id"] for i in call(f"{GAME}/users/{self.uid}/items")[1]["items"]})
+
+        sent.clear()
+        server.announce_season_ends()
+        self.assertEqual(sent, [])                      # nobody is in the game
+        call(f"{DIRECT}/users/{self.uid}/seasons?season_ids=202701")
+        server._last_seen[self.uid] = time.time()
+        for _ in range(2):
+            server.announce_season_ends()
+        self.assertEqual([(s["type"], s["season_id"], s["user"]["rank_id"], s["user"]["position"]) for s in sent],
+                         [("season_end", 202612, 10, "1")])
+        self.assertEqual(sent[0]["goods"]["currencies"], [{"id": 1, "amount": 90}])
+
+        ore = self.amount(1)
+        self.assertEqual((self.join()[1]["score"], self.row()["rank"]), (600, 5))
+        self.assertEqual(self.amount(1) - ore, 4 * 7)   # paid for ranks 2 to 5
+        self.assertEqual(self.join()[1]["score"], 600)
+        self.assertEqual(self.amount(1) - ore, 4 * 7)
+
+    def test_what_the_client_is_told(self):
+        got = []
+        with unittest.mock.patch.object(broker, "push_notification", lambda n, target_user_id=None: got.append(n)), \
+                unittest.mock.patch.object(broker.time, "sleep"):
+            self.join()
+            self.points(290)
+            self.play(30)
+            broker.send_match_notifications(json.loads(json.dumps(sent[1])), "1")
+            tags = [(n["type"], n["context"].get("tag")) for n in got]
+            self.assertIn(("reward_promise", "season_progress_reward"), tags)
+            self.assertIn(("currencies_added", "season_progress_reward"), tags)
+            self.assertEqual([n["payload"]["rank_change"] for n in got if n["type"] == "season_progress"],
+                             [{"from": 1, "to": 2}])
+            got.clear()
+            self.finish(31)
+            broker.send_match_notifications(json.loads(json.dumps(sent[2])), "1")
+            self.assertNotIn("season_progress", [n["type"] for n in got])
+            got.clear()
+            broker.send_season_notifications({"type": "season_end", "season_id": 202612, "user": {"rank_id": 2},
+                                              "goods": {**server.NO_GOODS, "currencies": [{"id": 1, "amount": 5}]},
+                                              "currency_totals": {"1": 50}}, "1")
+        self.assertEqual([(n["type"], n["context"].get("tag"), n["context"]["season_id"]) for n in got],
+                         [("reward_promise", "season_ended_reward", 202612), ("season_ended", None, 202612),
+                          ("currencies_added", "season_ended_reward", 202612)])
+
+
 class Challenges(Base):
     def test_reward_once_progress_always(self):
         url = f"{GAME}/users/{self.uid}/accomplishments"
@@ -331,9 +542,22 @@ class Direct(Base):
         self.assertEqual(self.data()["inventory"], {"1": 1})
 
 
+class StarterDecks(unittest.TestCase):
+    def test_built_from_the_players_own_cards(self):
+        cards = [{"id": n, "card_definition": {"card_template_id": t, "premium": p}}
+                 for n, (t, p) in enumerate([(1, False), (1, True), (2, True), (2, True), (2, False), (3, True)])]
+        with unittest.mock.patch.object(server, "STARTER_DECKS", [
+                ("A", "Monster", [1, 2, 2]), ("missing card", "Monster", [1, 9]), ("B", "Skellige", [3, 1])]):
+            decks = server.make_starter_decks(cards, 7)
+        self.assertEqual([(d["id"], d["name"], d["is_current"], [c["id"] for c in d["user_cards"]]) for d in decks],
+                         [(1, "A", True, [1, 2, 3]), (2, "B", False, [5, 1])])
+        self.assertTrue(all(len(d[2]) == 26 for d in server.STARTER_DECKS))
+
+
 class Rewards(Base):
     def test_served_to_the_client(self):
-        self.assertEqual(len(call(GAME + "/rewards")[1]["items"]), len(REWARDS))
+        served = [r for r in call(GAME + "/rewards")[1]["items"] if "season_id" not in (r["event_params"] or {})]
+        self.assertEqual(served, [r for r in REWARDS if "season_id" not in (r["event_params"] or {})])
 
     def test_slots(self):
         block = _reward("x", {}, [(1, _ore(1)), (1, _ore(2)), (0.5, _ore(3)), (0.5, _ore(4)), (0.5, _ore(5))], slots=4)["rewards"]

@@ -6,10 +6,13 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 import socketserver
 import ssl
 import re
+import threading
 import time
 import random
 from datetime import datetime, timezone
 import xml.etree.ElementTree as ET
+
+import seasons
 
 # Server data dir (gwent.db / users.json / per-user data / Templates.xml).
 # Override with GWENT_DATA_DIR; defaults to a "data" folder next to this script.
@@ -91,7 +94,7 @@ def _user_data_path(user_id):
 # ---------------------------------------------------------------------------
 _mm_tickets = {}   # { ticket_id: {id, game_version, type, platform, phase, lobby_id, user_id} }
 _mm_lobbies = {}   # { lobby_id: {id, endpoint, state, users:[{id,access_key,ip},...]} }
-_paired_modes = {}  # { account_id: (ticket type, unix time paired) }
+_paired_modes = {}  # { account_id: (ticket type, unix time paired, opponent's ranked points or None) }
 _mm_next_id = 1
 MM_TICKET_TIMEOUT = 10  # a client polls its ticket every 2 s; without polls it is gone
 _mm_lock = __import__("threading").Lock()
@@ -541,156 +544,59 @@ def find_card_templates_file():
             return path
     return None
 
-STARTER_DECKS = [   {   'id': 1,
-        'name': 'Mulligan Elves',
-        'faction': 'Scoiatael',
-        'is_current': True,
-        'user_cards': [   {'id': 101660, 'card_definition': None, 'state': 'New'},
-                          {'id': 101674, 'card_definition': None, 'state': 'New'},
-                          {'id': 100220, 'card_definition': None, 'state': 'New'},
-                          {'id': 100221, 'card_definition': None, 'state': 'New'},
-                          {'id': 100222, 'card_definition': None, 'state': 'New'},
-                          {'id': 101120, 'card_definition': None, 'state': 'New'},
-                          {'id': 101121, 'card_definition': None, 'state': 'New'},
-                          {'id': 101122, 'card_definition': None, 'state': 'New'},
-                          {'id': 100580, 'card_definition': None, 'state': 'New'},
-                          {'id': 100581, 'card_definition': None, 'state': 'New'},
-                          {'id': 100582, 'card_definition': None, 'state': 'New'},
-                          {'id': 100196, 'card_definition': None, 'state': 'New'},
-                          {'id': 100197, 'card_definition': None, 'state': 'New'},
-                          {'id': 100198, 'card_definition': None, 'state': 'New'},
-                          {'id': 101326, 'card_definition': None, 'state': 'New'},
-                          {'id': 101570, 'card_definition': None, 'state': 'New'},
-                          {'id': 101320, 'card_definition': None, 'state': 'New'},
-                          {'id': 101318, 'card_definition': None, 'state': 'New'},
-                          {'id': 101716, 'card_definition': None, 'state': 'New'},
-                          {'id': 101568, 'card_definition': None, 'state': 'New'},
-                          {'id': 101308, 'card_definition': None, 'state': 'New'},
-                          {'id': 101236, 'card_definition': None, 'state': 'New'},
-                          {'id': 101306, 'card_definition': None, 'state': 'New'},
-                          {'id': 101114, 'card_definition': None, 'state': 'New'},
-                          {'id': 101115, 'card_definition': None, 'state': 'New'},
-                          {'id': 101116, 'card_definition': None, 'state': 'New'}]},
-    {   'id': 2,
-        'name': 'Cursed Adda',
-        'faction': 'NorthernKingdom',
-        'is_current': False,
-        'user_cards': [   {'id': 101704, 'card_definition': None, 'state': 'New'},
-                          {'id': 101624, 'card_definition': None, 'state': 'New'},
-                          {'id': 101390, 'card_definition': None, 'state': 'New'},
-                          {'id': 101466, 'card_definition': None, 'state': 'New'},
-                          {'id': 101084, 'card_definition': None, 'state': 'New'},
-                          {'id': 101085, 'card_definition': None, 'state': 'New'},
-                          {'id': 101086, 'card_definition': None, 'state': 'New'},
-                          {'id': 101096, 'card_definition': None, 'state': 'New'},
-                          {'id': 101097, 'card_definition': None, 'state': 'New'},
-                          {'id': 101098, 'card_definition': None, 'state': 'New'},
-                          {'id': 101078, 'card_definition': None, 'state': 'New'},
-                          {'id': 101079, 'card_definition': None, 'state': 'New'},
-                          {'id': 101080, 'card_definition': None, 'state': 'New'},
-                          {'id': 101090, 'card_definition': None, 'state': 'New'},
-                          {'id': 101091, 'card_definition': None, 'state': 'New'},
-                          {'id': 101092, 'card_definition': None, 'state': 'New'},
-                          {'id': 101108, 'card_definition': None, 'state': 'New'},
-                          {'id': 101109, 'card_definition': None, 'state': 'New'},
-                          {'id': 101110, 'card_definition': None, 'state': 'New'},
-                          {'id': 101252, 'card_definition': None, 'state': 'New'},
-                          {'id': 101248, 'card_definition': None, 'state': 'New'},
-                          {'id': 101244, 'card_definition': None, 'state': 'New'},
-                          {'id': 101718, 'card_definition': None, 'state': 'New'},
-                          {'id': 101720, 'card_definition': None, 'state': 'New'},
-                          {'id': 101250, 'card_definition': None, 'state': 'New'},
-                          {'id': 101526, 'card_definition': None, 'state': 'New'}]},
-    {   'id': 3,
-        'name': 'Wild Hunt Frost',
-        'faction': 'Monster',
-        'is_current': False,
-        'user_cards': [   {'id': 101540, 'card_definition': None, 'state': 'New'},
-                          {'id': 101554, 'card_definition': None, 'state': 'New'},
-                          {'id': 101542, 'card_definition': None, 'state': 'New'},
-                          {'id': 101550, 'card_definition': None, 'state': 'New'},
-                          {'id': 101240, 'card_definition': None, 'state': 'New'},
-                          {'id': 101546, 'card_definition': None, 'state': 'New'},
-                          {'id': 101292, 'card_definition': None, 'state': 'New'},
-                          {'id': 100736, 'card_definition': None, 'state': 'New'},
-                          {'id': 100737, 'card_definition': None, 'state': 'New'},
-                          {'id': 100738, 'card_definition': None, 'state': 'New'},
-                          {'id': 100526, 'card_definition': None, 'state': 'New'},
-                          {'id': 100527, 'card_definition': None, 'state': 'New'},
-                          {'id': 100528, 'card_definition': None, 'state': 'New'},
-                          {'id': 100160, 'card_definition': None, 'state': 'New'},
-                          {'id': 100161, 'card_definition': None, 'state': 'New'},
-                          {'id': 100958, 'card_definition': None, 'state': 'New'},
-                          {'id': 100959, 'card_definition': None, 'state': 'New'},
-                          {'id': 100166, 'card_definition': None, 'state': 'New'},
-                          {'id': 100167, 'card_definition': None, 'state': 'New'},
-                          {'id': 100016, 'card_definition': None, 'state': 'New'},
-                          {'id': 100017, 'card_definition': None, 'state': 'New'},
-                          {'id': 100018, 'card_definition': None, 'state': 'New'},
-                          {'id': 101230, 'card_definition': None, 'state': 'New'},
-                          {'id': 101234, 'card_definition': None, 'state': 'New'},
-                          {'id': 101278, 'card_definition': None, 'state': 'New'},
-                          {'id': 101420, 'card_definition': None, 'state': 'New'}]},
-    {   'id': 4,
-        'name': 'Emhyr Spies',
-        'faction': 'Nilfgaard',
-        'is_current': False,
-        'user_cards': [   {'id': 101654, 'card_definition': None, 'state': 'New'},
-                          {'id': 101620, 'card_definition': None, 'state': 'New'},
-                          {'id': 101738, 'card_definition': None, 'state': 'New'},
-                          {'id': 101598, 'card_definition': None, 'state': 'New'},
-                          {'id': 101604, 'card_definition': None, 'state': 'New'},
-                          {'id': 101380, 'card_definition': None, 'state': 'New'},
-                          {'id': 101374, 'card_definition': None, 'state': 'New'},
-                          {'id': 101218, 'card_definition': None, 'state': 'New'},
-                          {'id': 101376, 'card_definition': None, 'state': 'New'},
-                          {'id': 101378, 'card_definition': None, 'state': 'New'},
-                          {'id': 101358, 'card_definition': None, 'state': 'New'},
-                          {'id': 100682, 'card_definition': None, 'state': 'New'},
-                          {'id': 100683, 'card_definition': None, 'state': 'New'},
-                          {'id': 100712, 'card_definition': None, 'state': 'New'},
-                          {'id': 100713, 'card_definition': None, 'state': 'New'},
-                          {'id': 100714, 'card_definition': None, 'state': 'New'},
-                          {'id': 100322, 'card_definition': None, 'state': 'New'},
-                          {'id': 100688, 'card_definition': None, 'state': 'New'},
-                          {'id': 100689, 'card_definition': None, 'state': 'New'},
-                          {'id': 100316, 'card_definition': None, 'state': 'New'},
-                          {'id': 100317, 'card_definition': None, 'state': 'New'},
-                          {'id': 100298, 'card_definition': None, 'state': 'New'},
-                          {'id': 100299, 'card_definition': None, 'state': 'New'},
-                          {'id': 100844, 'card_definition': None, 'state': 'New'},
-                          {'id': 100838, 'card_definition': None, 'state': 'New'},
-                          {'id': 100334, 'card_definition': None, 'state': 'New'}]},
-    {   'id': 5,
-        'name': 'Bran Discard',
-        'faction': 'Skellige',
-        'is_current': False,
-        'user_cards': [   {'id': 101648, 'card_definition': None, 'state': 'New'},
-                          {'id': 101684, 'card_definition': None, 'state': 'New'},
-                          {'id': 101672, 'card_definition': None, 'state': 'New'},
-                          {'id': 101590, 'card_definition': None, 'state': 'New'},
-                          {'id': 101584, 'card_definition': None, 'state': 'New'},
-                          {'id': 101354, 'card_definition': None, 'state': 'New'},
-                          {'id': 101348, 'card_definition': None, 'state': 'New'},
-                          {'id': 101340, 'card_definition': None, 'state': 'New'},
-                          {'id': 101350, 'card_definition': None, 'state': 'New'},
-                          {'id': 101346, 'card_definition': None, 'state': 'New'},
-                          {'id': 101352, 'card_definition': None, 'state': 'New'},
-                          {'id': 100892, 'card_definition': None, 'state': 'New'},
-                          {'id': 100652, 'card_definition': None, 'state': 'New'},
-                          {'id': 100653, 'card_definition': None, 'state': 'New'},
-                          {'id': 100654, 'card_definition': None, 'state': 'New'},
-                          {'id': 100646, 'card_definition': None, 'state': 'New'},
-                          {'id': 100647, 'card_definition': None, 'state': 'New'},
-                          {'id': 100648, 'card_definition': None, 'state': 'New'},
-                          {'id': 100748, 'card_definition': None, 'state': 'New'},
-                          {'id': 100749, 'card_definition': None, 'state': 'New'},
-                          {'id': 100750, 'card_definition': None, 'state': 'New'},
-                          {'id': 100898, 'card_definition': None, 'state': 'New'},
-                          {'id': 100899, 'card_definition': None, 'state': 'New'},
-                          {'id': 100256, 'card_definition': None, 'state': 'New'},
-                          {'id': 100257, 'card_definition': None, 'state': 'New'},
-                          {'id': 100258, 'card_definition': None, 'state': 'New'}]}]
+# Prebuilt decks for new full-collection accounts: name, faction, card template
+# ids. The first card is the leader.
+STARTER_DECKS = [
+    ('Mulligan Elves', 'Scoiatael', [
+        200165, 200209, 142313, 142313, 142313, 201638, 201638, 201638, 142309,
+        142309, 142309, 142303, 142303, 142303, 142214, 142103, 142211, 142210,
+        201615, 142102, 142204, 113209, 142203, 201636, 201636, 201636,
+    ]),
+    ('Cursed Adda', 'NorthernKingdom', [
+        201595, 200056, 200022, 201650, 201625, 201625, 201625, 201630, 201630,
+        201630, 201624, 201624, 201624, 201628, 201628, 201628, 201633, 201633,
+        201633, 122207, 122205, 122203, 201618, 201620, 122206, 122104,
+    ]),
+    ('Wild Hunt Frost', 'Monster', [
+        131101, 132106, 131102, 132104, 113309, 132102, 132214, 200026, 200026,
+        200026, 132402, 132402, 132402, 132309, 132309, 200301, 200301, 132310,
+        132310, 113302, 113302, 113302, 113206, 113208, 132204, 200218,
+    ]),
+    ('Emhyr Spies', 'Nilfgaard', [
+        200162, 200032, 201776, 162102, 162105, 162213, 162210, 112215, 162211,
+        162212, 162202, 162304, 162304, 162314, 162314, 162314, 162310, 162307,
+        162307, 162308, 162308, 162302, 162302, 200118, 200115, 162315,
+    ]),
+    ('Bran Discard', 'Skellige', [
+        200159, 200226, 200177, 152106, 152103, 153201, 152211, 152206, 152213,
+        152209, 152214, 200145, 152316, 152316, 152316, 152314, 152314, 152314,
+        200036, 200036, 200036, 200146, 200146, 152305, 152305, 152305,
+    ]),
+]
+
+
+def make_starter_decks(cards, user_id):
+    """STARTER_DECKS made of the player's own premium cards. A deck whose cards
+    don't all exist in this server's card data is left out."""
+    copies = {}
+    for card in cards:
+        definition = card["card_definition"]
+        if definition["premium"]:
+            copies.setdefault(definition["card_template_id"], []).append(card["id"])
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    decks = []
+    for name, faction, templates in STARTER_DECKS:
+        # the n-th time a card appears in the deck, use the player's n-th copy
+        ids = [copies.get(t, [])[templates[:i].count(t):][:1] for i, t in enumerate(templates)]
+        if not all(ids):
+            continue
+        decks.append({
+            "id": len(decks) + 1, "name": name, "faction": faction, "is_current": not decks,
+            "user_cards": [{"id": i, "card_definition": None, "state": "New"} for [i] in ids],
+            "user_id": user_id, "date_created": now, "date_modified": now,
+        })
+    return decks
+
 
 def load_card_pool():
     """Parse card templates and group by rarity. Returns {rarity: [templateId, ...]}"""
@@ -819,6 +725,23 @@ def _extract_uid_from_jwt(auth_header):
     except Exception:
         pass
     return 0
+
+
+DEFAULT_SETTINGS = {
+    "ranked_ai": True,      # do ranked matches against the AI change the points?
+}
+
+def server_setting(name):
+    """A setting of this server from settings.json in the data folder. Read every
+    time, so a change works at once, without a restart or an update for players."""
+    try:
+        with open(os.path.join(DATA_DIR, "settings.json"), encoding="utf-8-sig") as f:
+            return json.load(f).get(name, DEFAULT_SETTINGS[name])
+    except FileNotFoundError:
+        pass
+    except (ValueError, AttributeError) as e:
+        print(f"[SETTINGS] settings.json is not valid, using the defaults: {e}")
+    return DEFAULT_SETTINGS[name]
 
 
 def waiting_tickets():
@@ -1020,7 +943,16 @@ def _pick_reward_card(card):
     return random.choice(pool[rarity]) * 100 + (1 if card.get("premium") else 0)
 
 
+NO_GOODS = {"currencies": [], "items": [], "cards": []}
+RANKED_ITEMS = seasons.ranked_items()
+
 _granted_item_ids = itertools.count(int(time.time() * 1000))
+
+def owns_vanity(data, item_id):
+    """Accounts with a "ranked_items" list have to win those items. Older and
+    full-collection accounts have no such list and own everything."""
+    return item_id not in RANKED_ITEMS or item_id in data.get("ranked_items", [item_id])
+
 
 def grant_goods(data, rewards):
     """Add everything in `rewards` (a list of reward dicts) to the player's data.
@@ -1040,11 +972,13 @@ def grant_goods(data, rewards):
         for it in (reward.get("item_definitions") or []):
             item_def_id = int(it["id"])
             # Card kegs are counted in the inventory. Everything else is a
-            # border/title/avatar, and every account already owns all of those
-            # (GET /items lists VANITY_ITEMS).
+            # border/title/avatar, and every account already owns all of those,
+            # except the ones to be won in ranked play (see owns_vanity).
             if item_def_id == 1:
                 inv = data.setdefault("inventory", {})
                 inv["1"] = inv.get("1", 0) + 1
+            elif item_def_id in RANKED_ITEMS and item_def_id not in data.get("ranked_items", [item_def_id]):
+                data["ranked_items"].append(item_def_id)
             items.append({"id": next(_granted_item_ids), "item_def_id": item_def_id})
 
         for card in (reward.get("cards") or []):
@@ -1120,6 +1054,163 @@ def award_match_progress(data, won, rounds_won):
         "crowns_after":  crowns_after,
         "wins_today":    data["wins_today"],
     }
+
+
+# ── Ranked play (rules in seasons.py) ──────────────────────────────────
+
+_rank_ready = set()   # players whose client has loaded the seasons and can show a season end
+_settle_lock = threading.Lock()
+
+
+def current_season():
+    return seasons.season_at(datetime.now(timezone.utc))
+
+
+def known_seasons():
+    """Seasons to tell clients about: they need the last ones to show how a season
+    ended, and the next to switch over while the game is open."""
+    now = current_season()
+    return [seasons.shift(now, n) for n in range(-3, 3)]
+
+
+def season_reward(season, event_type, **params):
+    for entry in seasons.reward_definitions(season, load_rewards_dump().get("items", [])):
+        have = entry["event_params"]
+        if entry["event_type"] == event_type and all(have[k] == v for k, v in params.items()):
+            return roll_reward(entry["rewards"])
+    return []
+
+
+def rank_up_goods(data, season, rank_from, rank_to):
+    rewards = []
+    for rank in range(rank_from + 1, rank_to + 1):
+        rewards += season_reward(season, "rank_up", rank_id=str(rank))
+    return grant_goods(data, rewards)
+
+
+def join_season(uid, data):
+    """The player's row of the current season. Whoever is new to the season starts
+    with half of the points they had last, and is paid for the ranks that gives.
+    Returns (row, goods); the caller must save `data`."""
+    season, rows = current_season(), _db.get_rankings(uid)
+    if rows and rows[0]["season"] == season:
+        return rows[0], NO_GOODS
+    points = rows[0]["points"] // 2 if rows else 0
+    row = {"season": season, "user_id": int(uid), "points": points, "rank": seasons.rank_for(points),
+           "wins": 0, "losses": 0, "draws": 0}
+    _db.save_ranking(row)
+    return row, rank_up_goods(data, season, 1, row["rank"])
+
+
+def award_rank_progress(uid, data, won, rounds_won, opponent_points=None, counts=True):
+    """Change the points for a finished ranked match and pay the ranks reached.
+    counts=False: nothing changes, but the client gets the "no change" it waits for."""
+    row, goods = join_season(uid, data)
+    before = dict(row)
+    if counts:
+        # Two rounds won without winning the match is a draw.
+        result = "win" if won else "draw" if rounds_won >= 2 else "loss"
+        row[{"win": "wins", "draw": "draws", "loss": "losses"}[result]] += 1
+        row["points"] = max(0, row["points"] + seasons.points_change(result, row["points"], opponent_points))
+        row["rank"] = max(row["rank"], seasons.rank_for(row["points"]))
+        _db.save_ranking(row)
+    if row["rank"] > before["rank"]:
+        reached = rank_up_goods(data, row["season"], before["rank"], row["rank"])
+        goods = {kind: goods[kind] + reached[kind] for kind in goods}
+    return {"season": {"season_id": row["season"],
+                       "score_from": before["points"], "score_to": row["points"],
+                       "rank_from": before["rank"], "rank_to": row["rank"]},
+            "rank_goods": goods}
+
+
+def ranking_record(row, position=0, name=""):
+    """A row in the form of the client's RankedLeaderboardRecord."""
+    data = load_data(row["user_id"])
+    title = next((v["id"] for v in data.get("equipped_vanity", []) if v["category"] == "Title"), None)
+    return {"username": name, "score": row["points"], "position": str(position or "-"),
+            "level": data.get("level", 1), "rank_id": row["rank"], "wins_count": row["wins"],
+            "losses_count": row["losses"], "draws_count": row["draws"], "leaderboard": "all_platforms",
+            "platform": "GOG", "continent": "EU", "continental_position": str(position or "-"), "title": title}
+
+
+def ranking_position(season, uid):
+    return next((r["position"] for r in _db.leaderboard(season) if r["user_id"] == int(uid)), 0)
+
+
+def settle_seasons():
+    """Pay everybody whose season is over, once. Works from the stored rows, so it
+    doesn't matter whether the server was running when the season ended."""
+    with _settle_lock:
+        unpaid = _db.unpaid_rankings(current_season())
+        positions = {s: {r["user_id"]: r["position"] for r in _db.leaderboard(s)} for s in {r["season"] for r in unpaid}}
+        for row in unpaid:
+            season, uid = row["season"], row["user_id"]
+            position = positions[season].get(uid, 0)
+            rewards = []
+            for rank in range(2, row["rank"] + 1):
+                rewards += season_reward(season, "season_end", rank_id=str(rank))
+            for last in seasons.TOP_POSITIONS:
+                if 0 < position <= last:
+                    rewards += season_reward(season, "season_end_elite_vanity", position_to=last)
+            with _request_lock(uid):
+                data = load_data(uid)
+                goods = grant_goods(data, rewards)
+                _db.save_ranking({**row, "end_goods": json.dumps(goods)})
+                save_data(data, uid)
+            print(f"[SEASON] {season} ended for user {uid}: rank {row['rank']}, position {position or '-'}")
+
+
+def announce_season_ends():
+    """Show ended seasons to the players who are in the game and haven't seen it."""
+    for row in _db.unannounced_rankings():
+        uid, season = row["user_id"], row["season"]
+        if uid not in _rank_ready or time.time() - _last_seen.get(uid, 0) >= PRESENCE_ONLINE_WINDOW:
+            continue
+        _db.set_announced(season, uid)
+        if season not in known_seasons():
+            continue        # too long ago; the client would refuse a season it doesn't know
+        trigger_broker({"type": "season_end", "target_user_id": str(uid), "season_id": season,
+                        "user": ranking_record(row, ranking_position(season, uid)),
+                        "goods": json.loads(row["end_goods"])}, load_data(uid))
+
+
+def season_loop():
+    while True:
+        try:
+            settle_seasons()
+            announce_season_ends()
+        except Exception as e:
+            print(f"[SEASON] {type(e).__name__}: {e}")
+            _db.rollback()
+        time.sleep(5)
+
+
+def ranked_points(uid):
+    """Points in the current season, None if the player isn't in it."""
+    rows = _db.get_rankings(uid) if USE_SQLITE else []
+    return rows[0]["points"] if rows and rows[0]["season"] == current_season() else None
+
+
+def finish_match(uid, game_id, mode, source, won, rounds_won, opponent_points=None):
+    """Record a finished match, pay it, and tell the player's client. Each match
+    pays a player once, also if it is reported twice. Returns False if it was
+    already paid."""
+    with _request_lock(uid):
+        if USE_SQLITE and uid and game_id and not _db.record_match(
+                game_id, uid, mode, source, won, rounds_won):
+            print(f"[GAME FINISH] game_id={game_id} user={uid} already paid, ignoring")
+            return False
+        data = load_data(uid)
+        progress = award_match_progress(data, won, rounds_won)
+        if USE_SQLITE and uid and mode == "ranked":
+            counts = source != "client" or server_setting("ranked_ai")
+            progress.update(award_rank_progress(uid, data, won, rounds_won, opponent_points, counts))
+        save_data(data, uid)
+    print(f"[GAME FINISH] game_id={game_id} user={uid} mode={mode} won={won} {progress}")
+    trigger_broker({"game_id": game_id,
+                    "target_user_id": str(uid) if uid else None,
+                    **progress}, data)
+    return True
 
 
 def trigger_broker(payload, data):
@@ -1292,6 +1383,11 @@ class GwentHandler(BaseHTTPRequestHandler):
             self.send_json({"players": online_players()})
             return
 
+        # ---- Settings of this server (mod) ----
+        if path == "/settings":
+            self.send_json({name: server_setting(name) for name in DEFAULT_SETTINGS})
+            return
+
         # ---- GOG Auth API (auth.gog.com) ----
         # GET /token — returns fake OAuth token; extracts user_id from the
         # incoming refresh_token (format: "privateserver_{user_id}"), or checks
@@ -1460,12 +1556,10 @@ class GwentHandler(BaseHTTPRequestHandler):
             self.send_json(self.get_shop_products())
             
         elif re.match(r"^/users/\d+/seasons$", path):
-            self.send_json({
-                "items": [{"id": 1, "name": "Season 1", "is_current": True,
-                           "start_date": "2017-01-01T00:00:00",
-                           "end_date": "2027-01-01T00:00:00"}],
-                "total_count": 1
-            })
+            rows = _db.get_rankings(uid) if USE_SQLITE else []
+            _rank_ready.add(int(uid))
+            self.send_json(self.collection_response(
+                [{"season_id": r["season"], "rank_id": r["rank"], "leaderboard": "all_platforms"} for r in rows]))
 
         # ---- Public profile — host-aware, must distinguish profile vs rankings/inventory ----
         elif re.match(r"^/users/\d+/public$", path):
@@ -1513,9 +1607,13 @@ class GwentHandler(BaseHTTPRequestHandler):
                 self.send_json({"equipped": equipped})
             else:
                 # rankings + inventory domains
+                rows = _db.get_rankings(uid) if USE_SQLITE else []
+                season = current_season()
+                current = next((r for r in rows if r["season"] == season), {"rank": 1, "season": season})
+                best = max(rows, key=lambda r: (r["rank"], r["season"]), default=current)
                 self.send_json({
-                    "current_season": {"rank_id": 1, "season_id": 1},
-                    "best_season": {"rank_id": 5, "season_id": 1}
+                    "current_season": {"rank_id": current["rank"], "season_id": current["season"]},
+                    "best_season": {"rank_id": best["rank"], "season_id": best["season"]}
                 })
                 
         # Bare user lookup — seawolf-profile login check
@@ -1568,24 +1666,32 @@ class GwentHandler(BaseHTTPRequestHandler):
                         "platform": "GOG"
                     })
 
-        # ---- Rankings seasons ----
-        # The game requests /rankings/seasons (not /seasons)
-        elif re.match(r"^/rankings/seasons$", path):
-            self.send_json({
-                "items": [{"id": 1, "name": "Season 1", "is_current": True,
-                           "start_date": "2017-01-01T00:00:00",
-                           "end_date": "2027-01-01T00:00:00"}],
-                "total_count": 1
-            })
+        # ---- Ranked seasons ----
+        elif re.match(r"^/rankings/seasons$", path):   # ?is_current=1
+            self.send_json(self.collection_response([seasons.describe(current_season())]))
 
-        # ---- Legacy /seasons fallback ----
         elif re.match(r"^/seasons$", path):
-            self.send_json({
-                "items": [{"id": 1, "name": "Season 1", "is_current": True,
-                           "start_date": "2017-01-01T00:00:00",
-                           "end_date": "2027-01-01T00:00:00"}],
-                "total_count": 1
-            })
+            self.send_json(self.collection_response([seasons.describe(s) for s in known_seasons()]))
+
+        elif USE_SQLITE and re.match(r"^/seasons/\d+/leaderboards/\w+/users$", path):
+            from urllib.parse import urlparse, parse_qs
+            qs = parse_qs(urlparse(self.path).query)
+            number = lambda key, default: max(1, int(qs.get(key, [default])[0]))
+            limit, page = number("limit", 100), number("page", 1)
+            rows = _db.leaderboard(path.split("/")[2])
+            shown = rows[(page - 1) * limit:page * limit]
+            self.send_json({"items": [ranking_record(r, r["position"], r["username"]) for r in shown],
+                            "total_count": len(rows), "limit": limit, "page_token": str(page),
+                            "next_page_token": str(page + 1) if page * limit < len(rows) else None})
+
+        elif USE_SQLITE and re.match(r"^/seasons/\d+/users/\d+$", path):
+            season, who = int(path.split("/")[2]), int(path.split("/")[4])
+            row = next((r for r in _db.get_rankings(who) if r["season"] == season), None)
+            if row:
+                user = _db.get_user_by_id(who)
+                self.send_json(ranking_record(row, ranking_position(season, who), user["username"] if user else ""))
+            else:
+                self.send_json({"error": "not in this season"}, status=404)
 
         # ---- Quests (gwent-quests.gog.com) ----
         # The game GETs https://gwent-quests.gog.com/quest_definitions and
@@ -1643,6 +1749,8 @@ class GwentHandler(BaseHTTPRequestHandler):
                 {"id": 29999, "category": "Title"},])
             equipped_ids = {v["id"] for v in equipped_vanity}
             for v in VANITY_ITEMS:
+                if not owns_vanity(data, v["id"]):
+                    continue
                 items.append({
                     "id": v["id"],
                     "item_definition": {
@@ -1805,7 +1913,13 @@ class GwentHandler(BaseHTTPRequestHandler):
             return
 
         elif re.match(r"^/rewards$", path):
-            self.send_json(load_rewards_dump())
+            dump = load_rewards_dump()
+            # The original ranked rewards belong to the seasons of 2017 and 2018.
+            items = [r for r in dump["items"]
+                     if r.get("event_type") not in ("rank_up", "season_end", "season_end_elite_vanity")]
+            for season in known_seasons():
+                items += seasons.reward_definitions(season, dump["items"])
+            self.send_json({**dump, "items": items, "total_count": len(items)})
 
         # ---- Debug: grant all cards ----
         elif re.match(r"^/debug/grant_all_cards$", path):
@@ -1999,7 +2113,10 @@ class GwentHandler(BaseHTTPRequestHandler):
                 data = load_data(str(new_id))
                 # Full collection option: grant all cards + max currencies
                 full_collection = body.get("full_collection", False)
-                if full_collection:
+                if not full_collection:
+                    data["ranked_items"] = []
+                    save_data(data, str(new_id))
+                else:
                     pool = load_card_pool()
                     from collections import Counter
                     existing_counts = Counter(c["card_definition"]["id"] for c in data["cards"])
@@ -2035,18 +2152,9 @@ class GwentHandler(BaseHTTPRequestHandler):
                     # Seed starter decks (idempotent: only when the account has
                     # none yet). Full-collection accounts get the prebuilt decks
                     # so they can jump straight into a match.
-                    seeded = 0
                     if not data.get("decks"):
-                        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-                        decks = []
-                        for d in STARTER_DECKS:
-                            nd = json.loads(json.dumps(d))  # deep copy
-                            nd["user_id"] = new_id
-                            nd["date_created"] = now
-                            nd["date_modified"] = now
-                            decks.append(nd)
-                        data["decks"] = decks
-                        seeded = len(decks)
+                        data["decks"] = make_starter_decks(data["cards"], new_id)
+                    seeded = len(data["decks"])
                     save_data(data, str(new_id))
                     print(f"[REGISTER] Granted {len(new_cards)} cards + max currencies + {seeded} starter decks to {username!r}")
                 print(f"[REGISTER] New user: id={new_id} username={username!r} full_collection={full_collection}")
@@ -2292,6 +2400,14 @@ class GwentHandler(BaseHTTPRequestHandler):
             save_data(data, uid)
             self.send_json({"user_card_pack_id": pack_id})
         
+        # A finished match against the AI (AiMatch.cs in the mod). It ran on the
+        # player's own PC, so there is no relay to report it. It pays the same as
+        # a match against a person.
+        elif re.match(r"^/users/\d+/ai_matches$", path):
+            paid = finish_match(uid, int(body["game_id"]), body["mode"], "client",
+                                bool(body["won"]), int(body["rounds_won"]))
+            self.send_json({"status": "ok" if paid else "duplicate"})
+
         #Save accomplishments/quest rewards and progression
         elif re.match(r"^/users/\d+/accomplishments$", path):
             acc_type   = body.get("type", "")
@@ -2376,6 +2492,21 @@ class GwentHandler(BaseHTTPRequestHandler):
             save_data(data, uid)
             self.send_json(self.collection_response(new_cards))
 
+        # Ranked — join the season (the client does this when Ranked is opened)
+        elif USE_SQLITE and re.match(r"^/seasons/\d+/leaderboards/\w+/users$", path):
+            uid = _extract_uid_from_jwt(self.headers.get("Authorization", ""))
+            if int(path.split("/")[2]) != current_season() or not _db.get_user_by_id(uid):
+                self.send_json({"error": "season is not running"}, status=404)
+                return
+            with _request_lock(uid):
+                data = load_data(uid)
+                row, goods = join_season(uid, data)
+                save_data(data, uid)
+            self.send_json(ranking_record(row, ranking_position(row["season"], uid)), status=201)
+            # The client waits for this, also if there is nothing to give.
+            trigger_broker({"type": "season_join", "target_user_id": str(uid),
+                            "season_id": row["season"], "goods": goods}, data)
+
         # Matchmaking — create ticket
         elif re.match(r"^/tickets$", path):
             global _mm_next_id
@@ -2406,8 +2537,9 @@ class GwentHandler(BaseHTTPRequestHandler):
                            and t["game_version"] == ticket["game_version"]]
                 if waiting:
                     other = waiting[0]
-                    for t in (ticket, other):
-                        _paired_modes[t["account_id"]] = (t["type"], time.time())
+                    for t, opponent in ((ticket, other), (other, ticket)):
+                        points = ranked_points(opponent["account_id"]) if t["type"] == "ranked" else None
+                        _paired_modes[t["account_id"]] = (t["type"], time.time(), points)
                     lobby_id = _mm_next_id
                     _mm_next_id += 1
 
@@ -2870,11 +3002,11 @@ class GwentHandler(BaseHTTPRequestHandler):
 
 
 def _match_mode(user_id, game_id):
-    """Queue type a match came from. The relay stamps game_id with the unix time
+    """(queue type a match came from, opponent's ranked points before it). The relay stamps game_id with the unix time
     the match started, so an older pairing that never got played is ignored.
     Friend matches have no ticket and come out as "unknown"."""
-    mode, paired_at = _paired_modes.get(int(user_id), ("unknown", 0))
-    return mode if -5 <= game_id - paired_at < 120 else "unknown"
+    mode, paired_at, points = _paired_modes.get(int(user_id), ("unknown", 0, None))
+    return (mode, points) if -5 <= game_id - paired_at < 120 else ("unknown", None)
 
 
 # ── Internal game-finish handler (plain HTTP on port 8444, called by relay.py) ──
@@ -2998,25 +3130,16 @@ class InternalHandler(BaseHTTPRequestHandler):
             won        = bool(body.get("won", rounds_won >= 2))
             game_id    = int(body.get("game_id", 0) or 0)
             uid        = body.get("user_id")  # Optional; relay can pass this
-            with _request_lock(uid):
-                # Each match pays a player once, also if it is reported twice.
-                if USE_SQLITE and uid and game_id and not _db.record_match(
-                        game_id, uid, _match_mode(uid, game_id), "relay", won, rounds_won):
-                    print(f"[GAME FINISH] game_id={game_id} user={uid} already paid, ignoring")
-                    self._send_json(200, {"status": "duplicate"})
-                    return
-                data = load_data(uid)
-                progress = award_match_progress(data, won, rounds_won)
-                save_data(data, uid)
+            mode, opponent_points = _match_mode(uid, game_id) if uid and game_id else ("unknown", None)
+            if not finish_match(uid, game_id, mode, "relay", won, rounds_won, opponent_points):
+                self._send_json(200, {"status": "duplicate"})
+                return
 
             # Record opponent pairing for recent-opponents list
             if game_id and uid:
                 _game_finish_pairs.setdefault(game_id, [])
-                _uname = data.get("username", "")
-                if not _uname and USE_SQLITE:
-                    _urow = _db.get_user_by_id(int(uid))
-                    if _urow:
-                        _uname = _urow["username"]
+                _urow = _db.get_user_by_id(int(uid)) if USE_SQLITE else None
+                _uname = _urow["username"] if _urow else ""
                 entry = {"user_id": int(uid), "won": won, "username": _uname}
                 _game_finish_pairs[game_id].append(entry)
                 # When both players have reported, record each as the other's opponent
@@ -3038,11 +3161,6 @@ class InternalHandler(BaseHTTPRequestHandler):
                             opps.insert(0, opp_entry)
                             _recent_opponents[me["user_id"]] = opps[:20]
                     del _game_finish_pairs[game_id]
-
-            print(f"[GAME FINISH] game_id={game_id} user={uid} won={won} {progress}")
-            trigger_broker({"game_id": game_id,
-                            "target_user_id": str(uid) if uid else None,
-                            **progress}, data)
 
             body_resp = b"OK"
             self.send_response(200)
@@ -3174,6 +3292,9 @@ if __name__ == "__main__":
     internal_server2 = _ThreadedInternalServer(("0.0.0.0", 8447), InviteHandler)
     _threading.Thread(target=internal_server2.serve_forever, daemon=True).start()
     print("[SERVER] Game-invite listener on 0.0.0.0:8447")
+
+    if USE_SQLITE:
+        _threading.Thread(target=season_loop, daemon=True).start()
 
     print("Gwent server running on port 8443")
     server.serve_forever()
