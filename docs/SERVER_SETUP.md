@@ -64,7 +64,7 @@ generated — both are required:
 
 ```bash
 scp setup_server.sh \
-    server.py broker.py relay.py db.py seasons.py \
+    server.py broker.py relay.py db.py seasons.py quests.py \
     rewards.json nginx-gwent.conf \
     ubuntu@<YOUR_PUBLIC_IP>:~
 scp -r static Data_definitions ubuntu@<YOUR_PUBLIC_IP>:~
@@ -88,7 +88,7 @@ the firewall ports, writes the nginx config, and creates the `systemd`
 services. Then put the files in place and start everything:
 
 ```bash
-sudo cp server.py broker.py relay.py db.py seasons.py \
+sudo cp server.py broker.py relay.py db.py seasons.py quests.py \
         rewards.json /opt/gwent-server/
 sudo cp -r static Data_definitions /opt/gwent-server/
 sudo chown -R gwent:gwent /opt/gwent-server

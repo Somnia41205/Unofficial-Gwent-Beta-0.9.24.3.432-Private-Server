@@ -1403,6 +1403,8 @@ namespace GwentBetaRestorationMod
                 _lastReportedGameLogId = gameLogId;
 
                 string json = "{\"p1\":" + p1Crowns + ",\"p2\":" + p2Crowns +
+                              ",\"c1\":" + Network.AiMatch.CardsPlayed(gc, EPlayerId.P1) +
+                              ",\"c2\":" + Network.AiMatch.CardsPlayed(gc, EPlayerId.P2) +
                               ",\"winner\":" + winner + ",\"game_id\":" + gameLogId + "}";
 
                 if (gc.Network != null)
@@ -2056,6 +2058,41 @@ namespace GwentBetaRestorationMod
         {
             __result = 1;
             return false;
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Patch: the game stopped while starting when it had been started
+    // about 25 times that day. It reuses its log file names then, and
+    // copying the log to a backup that already exists broke its logger.
+    // ---------------------------------------------------------------
+    [HarmonyPatch(typeof(FileLogger), "GetLogFilePath")]
+    public static class Patch_FileLogger_OldBackup
+    {
+        static void Prefix(string ___m_LogFilePath)
+        {
+            System.IO.File.Delete(___m_LogFilePath.Replace(".log", "bak.log"));
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Patch: the leaderboard remembered too much between two visits.
+    //  - The region: the tab started at Global again, the data stayed at
+    //    the last region, and the player's own row kept its old numbers.
+    //  - The season: after a season change it showed the old one until
+    //    the game was restarted.
+    // ---------------------------------------------------------------
+    [HarmonyPatch(typeof(LeaderboardController), "OpenLeaderboard")]
+    public static class Patch_LeaderboardController_StartFresh
+    {
+        static void Prefix(LeaderboardController __instance)
+        {
+            object global = GwentWebServiceClient.DTO.LeaderboardContinent.GLOBAL;
+            AccessTools.Field(typeof(LeaderboardController), "m_CurrentRegionFilter").SetValue(__instance, global);
+            object table = AccessTools.Field(typeof(LeaderboardController), "m_RankTableController").GetValue(__instance);
+            AccessTools.Field(table.GetType(), "m_CurrentRegionFilter").SetValue(table, global);
+            AccessTools.Field(table.GetType(), "m_CurrentSeason").SetValue(table, null);
+            AccessTools.Property(table.GetType(), "PlayerRankRecord").SetValue(table, null, null);
         }
     }
 

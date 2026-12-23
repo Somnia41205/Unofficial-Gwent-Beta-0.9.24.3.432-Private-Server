@@ -17,6 +17,7 @@ if not exist "deploy\broker.py"   (echo ERROR: deploy\broker.py not found & set 
 if not exist "deploy\relay.py"    (echo ERROR: deploy\relay.py not found & set MISSING=1)
 if not exist "deploy\db.py"       (echo ERROR: deploy\db.py not found & set MISSING=1)
 if not exist "deploy\seasons.py"  (echo ERROR: deploy\seasons.py not found & set MISSING=1)
+if not exist "deploy\quests.py"  (echo ERROR: deploy\quests.py not found & set MISSING=1)
 if not exist "deploy\server_host_main.py" (echo ERROR: deploy\server_host_main.py not found & set MISSING=1)
 if not exist "deploy\server_host_gui.py" (echo ERROR: deploy\server_host_gui.py not found & set MISSING=1)
 if not exist "Nginx\nginx.exe"    (echo ERROR: Nginx\nginx.exe not found & set MISSING=1)

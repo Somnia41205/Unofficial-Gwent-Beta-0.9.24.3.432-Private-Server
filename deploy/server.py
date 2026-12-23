@@ -12,6 +12,7 @@ import random
 from datetime import datetime, timezone
 import xml.etree.ElementTree as ET
 
+import quests
 import seasons
 
 # Server data dir (gwent.db / users.json / per-user data / Templates.xml).
@@ -751,6 +752,57 @@ def waiting_tickets():
             if t["phase"] == 0 and now - t["last_poll"] < MM_TICKET_TIMEOUT]
 
 
+# Ranked: how many ranks apart two players may be after so many seconds of searching.
+MM_RANK_RANGE = [(0, 0), (5, 3), (10, 7), (15, 99)]
+
+
+def find_opponent(ticket):
+    """The best waiting opponent for a ticket, or None: same queue, same game version,
+    closest rank, then closest points, then longest waiting. Who has searched longer
+    accepts a bigger difference, and one of the two accepting it is enough."""
+    now = time.time()
+
+    def distance(other):
+        return (abs(other["rank"] - ticket["rank"]), abs(other["points"] - ticket["points"]), other["created"])
+
+    def close_enough(other):
+        waited = now - min(ticket["created"], other["created"])
+        return distance(other)[0] <= max(ranks for seconds, ranks in MM_RANK_RANGE if waited >= seconds)
+
+    return min((t for t in waiting_tickets()
+                if t["type"] == ticket["type"] and t["game_version"] == ticket["game_version"]
+                and t["id"] != ticket["id"] and (t["account_id"] != ticket["account_id"] or not t["account_id"])
+                and close_enough(t)), key=distance, default=None)
+
+
+def pair_if_possible(ticket):
+    """Put a ticket and the best opponent into a lobby. Runs when a search starts and
+    whenever its client polls. Call with _mm_lock held."""
+    global _mm_next_id
+    opponent = find_opponent(ticket)
+    if opponent is None:
+        return
+    # The older ticket is the host (listens), the newer one connects to it.
+    host, client = sorted((ticket, opponent), key=lambda t: t["id"])
+    lobby_id = _mm_next_id
+    _mm_next_id += 1
+    _mm_lobbies[lobby_id] = {
+        "id": lobby_id,
+        "endpoint": "ws://{}:{}".format(MM_HOST_IP, MM_GAME_PORT),
+        "state": "assigned",
+        "game_version": ticket["game_version"],
+        "users": [{"id": str(t["user_id"]), "access_key": f"{role}-key-{t['id']}", "ip": MM_HOST_IP, "platform": "GOG"}
+                  for role, t in (("host", host), ("client", client))],
+    }
+    for t, other in ((host, client), (client, host)):
+        t["phase"] = 1
+        t["lobby_id"] = lobby_id
+        _paired_modes[t["account_id"]] = (t["type"], time.time(), other["points"] if t["type"] == "ranked" else None)
+    if ticket["type"] == "ranked":
+        print(f"[MATCHMAKING] ranks {host['rank']} and {client['rank']}, "
+              f"after {time.time() - host['created']:.0f} s and {time.time() - client['created']:.0f} s")
+
+
 def online_players():
     """Who is in the game right now, for the launcher: [{"name", "status"}].
     No user IDs, because they work as passwords. status is "menus", "playing",
@@ -1056,6 +1108,106 @@ def award_match_progress(data, won, rounds_won):
     }
 
 
+# ── Daily quests (rules in quests.py) ──────────────────────────────────
+
+_quests_checked = {}   # { user_id: day (UTC) this player got their daily quest check }
+
+
+def today():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def quest_book(data):
+    """{"active": [{"id", "quest", "value", "date"}], "granted": day, "swapped": day}"""
+    return data.setdefault("quests", {"active": [], "granted": "", "swapped": ""})
+
+
+def add_quest(book, without=None):
+    entry = {"id": next(_granted_item_ids), "quest": quests.pick([q["quest"] for q in book["active"]], without),
+             "value": 0, "date": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    book["active"].append(entry)
+    return entry
+
+
+def grant_daily_quest(data):
+    """One new quest a day, for players who come online with a free slot."""
+    book = quest_book(data)
+    if book["granted"] == today() or len(book["active"]) >= quests.SLOTS:
+        return None
+    book["granted"] = today()
+    return add_quest(book)
+
+
+def user_quest(uid, entry, state="active"):
+    """A player's quest as the client expects it."""
+    objective = quests.objective(entry["quest"])
+    return {"id": entry["id"], "user_id": int(uid), "state": state,
+            "date_created": entry["date"], "date_modified": entry["date"],
+            "quest_definition": {"id": entry["quest"], "type": "daily_quest"},
+            "user_quest_objectives": [{"current_value": entry["value"],
+                                       "current_percentage": entry["value"] * 100 // objective["value"],
+                                       "quest_objective_definition": objective}],
+            "global_quest_objectives": []}
+
+
+def current_deck(data):
+    """The deck the player has selected, or None. Accounts from before have several
+    marked as current, so the one changed last counts."""
+    decks = data.get("decks", [])
+    selected = [d for d in decks if d.get("is_current")]
+    if selected:
+        return max(selected, key=lambda d: d.get("date_modified") or d.get("date_created") or "")
+    return decks[0] if decks else None
+
+
+def deck_faction(data):
+    faction = (current_deck(data) or {}).get("faction", "")
+    return "NorthernKingdom" if faction == "NorthernRealms" else faction
+
+
+def profile_wins(data):
+    return {faction: data.get("wins", {}).get(faction, 0) for faction in quests.FACTIONS}
+
+
+def progress_quests(uid, data, mode, won, cards_played):
+    """Count a finished match towards the player's quests and pay the completed ones.
+    Returns the changed quests for the broker."""
+    if mode not in ("quick", "ranked"):
+        return []
+    faction = deck_faction(data)
+    book, changed = quest_book(data), []
+    for entry in list(book["active"]):
+        steps = quests.progress(entry["quest"], mode, won, faction, cards_played)
+        if not steps:
+            continue
+        needed = quests.DAILY[entry["quest"]][1]
+        entry["value"] = min(needed, entry["value"] + steps)
+        change = {"quest": user_quest(uid, entry)}
+        if entry["value"] == needed:
+            book["active"].remove(entry)
+            change = {"quest": user_quest(uid, entry, "complete"),
+                      "goods": grant_goods(data, roll_reward(
+                          find_reward("quest_complete", quest_definition_id=entry["quest"])))}
+        changed.append(change)
+    return changed
+
+
+def grant_quests_to_online_players():
+    """A new day has started while people are playing."""
+    for uid in list(_rank_ready):
+        if _quests_checked.get(uid) == today() or time.time() - _last_seen.get(uid, 0) >= PRESENCE_ONLINE_WINDOW:
+            continue
+        _quests_checked[uid] = today()
+        with _request_lock(uid):
+            data = load_data(uid)
+            entry = grant_daily_quest(data)
+            if entry:
+                save_data(data, uid)
+        if entry:
+            trigger_broker({"type": "quests", "target_user_id": str(uid),
+                            "quests": [{"quest": user_quest(uid, entry)}]}, data)
+
+
 # ── Ranked play (rules in seasons.py) ──────────────────────────────────
 
 _rank_ready = set()   # players whose client has loaded the seasons and can show a season end
@@ -1123,18 +1275,47 @@ def award_rank_progress(uid, data, won, rounds_won, opponent_points=None, counts
             "rank_goods": goods}
 
 
-def ranking_record(row, position=0, name=""):
+CONTINENTS = {continent: countries.split() for continent, countries in {
+    "EU": "AD AL AT AX BA BE BG BY CH CY CZ DE DK EE ES FI FO FR GB GG GI GR HR HU IE IM IS IT JE LI LT LU LV MC MD ME "
+          "MK MT NL NO PL PT RO RS RU SE SI SJ SK SM UA VA XK",
+    "NA": "AG AI AW BB BL BM BQ BS BZ CA CR CU CW DM DO GD GL GP GT HN HT JM KN KY LC MF MQ MS MX NI PA PM PR SV SX TC "
+          "TT US VC VG VI",
+    "AS": "AE AF AM AZ BD BH BN BT CC CN CX GE HK ID IL IN IO IQ IR JO JP KG KH KP KR KW KZ LA LB LK MM MN MO MV MY NP "
+          "OM PH PK PS QA SA SG SY TH TJ TM TR TW UZ VN YE",
+    "SA": "AR BO BR CL CO EC FK GF GY PE PY SR UY VE",
+    "OC": "AS AU CK FJ FM GU KI MH MP NC NF NR NU NZ PF PG PN PW SB TK TL TO TV UM VU WF WS",
+    "AF": "AO BF BI BJ BW CD CF CG CI CM CV DJ DZ EG EH ER ET GA GH GM GN GQ GW KE KM LR LS LY MA MG ML MR MU MW MZ NA "
+          "NE NG RE RW SC SD SH SL SN SO SS ST SZ TD TG TN TZ UG YT ZA ZM ZW",
+    "AN": "AQ BV GS HM TF",
+}.items()}
+
+
+def continent_of(country):
+    return next((c for c, countries in CONTINENTS.items() if country.upper() in countries), "Unknown")
+
+
+def ranking_record(row, position=0, name="", continental_position=0):
     """A row in the form of the client's RankedLeaderboardRecord."""
     data = load_data(row["user_id"])
     title = next((v["id"] for v in data.get("equipped_vanity", []) if v["category"] == "Title"), None)
     return {"username": name, "score": row["points"], "position": str(position or "-"),
             "level": data.get("level", 1), "rank_id": row["rank"], "wins_count": row["wins"],
             "losses_count": row["losses"], "draws_count": row["draws"], "leaderboard": "all_platforms",
-            "platform": "GOG", "continent": "EU", "continental_position": str(position or "-"), "title": title}
+            "platform": "GOG", "continent": data.get("continent", "Unknown"),
+            "continental_position": str(continental_position or "-"), "title": title}
 
 
 def ranking_position(season, uid):
     return next((r["position"] for r in _db.leaderboard(season) if r["user_id"] == int(uid)), 0)
+
+
+def own_ranking_record(row):
+    """The bottom row of the leaderboard: also with the position in the player's region."""
+    uid, season = row["user_id"], row["season"]
+    regional = next((r["position"] for r in _db.leaderboard(season, load_data(uid).get("continent", "Unknown"))
+                     if r["user_id"] == uid), 0)
+    user = _db.get_user_by_id(uid)
+    return ranking_record(row, ranking_position(season, uid), user["username"] if user else "", regional)
 
 
 def settle_seasons():
@@ -1179,19 +1360,20 @@ def season_loop():
         try:
             settle_seasons()
             announce_season_ends()
+            grant_quests_to_online_players()
         except Exception as e:
             print(f"[SEASON] {type(e).__name__}: {e}")
             _db.rollback()
         time.sleep(5)
 
 
-def ranked_points(uid):
-    """Points in the current season, None if the player isn't in it."""
+def ranked_row(uid):
+    """The player's row of the current season, None if they aren't in it."""
     rows = _db.get_rankings(uid) if USE_SQLITE else []
-    return rows[0]["points"] if rows and rows[0]["season"] == current_season() else None
+    return rows[0] if rows and rows[0]["season"] == current_season() else None
 
 
-def finish_match(uid, game_id, mode, source, won, rounds_won, opponent_points=None):
+def finish_match(uid, game_id, mode, source, won, rounds_won, opponent_points=None, cards_played=0):
     """Record a finished match, pay it, and tell the player's client. Each match
     pays a player once, also if it is reported twice. Returns False if it was
     already paid."""
@@ -1202,9 +1384,13 @@ def finish_match(uid, game_id, mode, source, won, rounds_won, opponent_points=No
             return False
         data = load_data(uid)
         progress = award_match_progress(data, won, rounds_won)
+        if won and mode in ("quick", "ranked"):     # for the profile page
+            faction = deck_faction(data)
+            data.setdefault("wins", {})[faction] = data.get("wins", {}).get(faction, 0) + 1
         if USE_SQLITE and uid and mode == "ranked":
             counts = source != "client" or server_setting("ranked_ai")
             progress.update(award_rank_progress(uid, data, won, rounds_won, opponent_points, counts))
+        progress["quests"] = progress_quests(uid, data, mode, won, cards_played)
         save_data(data, uid)
     print(f"[GAME FINISH] game_id={game_id} user={uid} mode={mode} won={won} {progress}")
     trigger_broker({"game_id": game_id,
@@ -1572,10 +1758,7 @@ class GwentHandler(BaseHTTPRequestHandler):
                     "progress_bar": {"level": data.get("level", 1), "crown_pieces": data.get("crown_pieces_today", 0)},
                     "accomplishments": data.get("accomplishments", []),
                     "stats": {
-                        "wins": {
-                            "Monster": 0, "Nilfgaard": 0, "NorthernKingdom": 0,
-                            "Scoiatael": 0, "Skellige": 0
-                        },
+                        "wins": profile_wins(data),
                         "ggs_sent_count": 0,
                         "ggs_received_count": 0
                     },
@@ -1638,10 +1821,7 @@ class GwentHandler(BaseHTTPRequestHandler):
                         },
                         "accomplishments": data.get("accomplishments", []),
                         "stats": {
-                            "wins": {
-                                "Monster": 0, "Nilfgaard": 0, "NorthernKingdom": 0,
-                                "Scoiatael": 0, "Skellige": 0
-                            },
+                            "wins": profile_wins(data),
                             "ggs_sent_count": 0,
                             "ggs_received_count": 0
                         },
@@ -1678,7 +1858,7 @@ class GwentHandler(BaseHTTPRequestHandler):
             qs = parse_qs(urlparse(self.path).query)
             number = lambda key, default: max(1, int(qs.get(key, [default])[0]))
             limit, page = number("limit", 100), number("page", 1)
-            rows = _db.leaderboard(path.split("/")[2])
+            rows = _db.leaderboard(path.split("/")[2], qs.get("continent", [None])[0])
             shown = rows[(page - 1) * limit:page * limit]
             self.send_json({"items": [ranking_record(r, r["position"], r["username"]) for r in shown],
                             "total_count": len(rows), "limit": limit, "page_token": str(page),
@@ -1688,28 +1868,27 @@ class GwentHandler(BaseHTTPRequestHandler):
             season, who = int(path.split("/")[2]), int(path.split("/")[4])
             row = next((r for r in _db.get_rankings(who) if r["season"] == season), None)
             if row:
-                user = _db.get_user_by_id(who)
-                self.send_json(ranking_record(row, ranking_position(season, who), user["username"] if user else ""))
+                self.send_json(own_ranking_record(row))
             else:
                 self.send_json({"error": "not in this season"}, status=404)
 
         # ---- Quests (gwent-quests.gog.com) ----
-        # The game GETs https://gwent-quests.gog.com/quest_definitions and
-        # /users/{id}/quests?state=active. This host was NOT redirected and had
-        # no handler, so the request escaped to the REAL (dead) gwent-quests
-        # server, timed out (Code:0 request_timeout, IsImportant=True), and the
-        # game's ServiceEvents fired ServiceTimeout -> GlobalNetworkManager
-        # "Enqueue connection lost" -> [SessionManager] Connection lost -> sign
-        # out (this was the real "service interrupted" cause; see GwentClient.log).
-        # Return EMPTY collections: satisfies the request with no quest-reward
-        # logic to implement. (gwent-quests.gog.com is now in the redirect lists.)
+        # These must be answered: a timeout here signs the player out.
         elif re.match(r"^/quest_definitions$", path):
-            self.send_json({"items": [], "total_count": 0, "limit": 100,
-                            "page_token": "", "next_page_token": None})
+            self.send_json(self.collection_response([quests.definition(q) for q in quests.DAILY]))
 
-        elif re.match(r"^/users/\d+/quests$", path):
-            self.send_json({"items": [], "total_count": 0, "limit": 100,
-                            "page_token": "", "next_page_token": None})
+        elif re.match(r"^/users/\d+/quests$", path):   # ?state=active, when signing in
+            _quests_checked[int(uid)] = today()
+            if grant_daily_quest(data):
+                save_data(data, uid)
+            self.send_json(self.collection_response([user_quest(uid, q) for q in quest_book(data)["active"]]))
+
+        elif re.match(r"^/users/\d+/quests/\d+$", path):
+            entry = next((q for q in quest_book(data)["active"] if q["id"] == int(path.split("/")[-1])), None)
+            if entry:
+                self.send_json(user_quest(uid, entry))
+            else:
+                self.send_json({"error": "no such quest"}, status=404)
 
         # ---- User products / payment methods ----
         elif re.match(r"^/users/\d+/products$", path):
@@ -1801,6 +1980,8 @@ class GwentHandler(BaseHTTPRequestHandler):
                 ticket = _mm_tickets.get(ticket_id)
                 if ticket:
                     ticket["last_poll"] = time.time()
+                    if ticket["phase"] == 0:
+                        pair_if_possible(ticket)
                 lobby = _mm_lobbies.get(ticket["lobby_id"]) if ticket and ticket["lobby_id"] else None
             if ticket is None:
                 self.send_response(404)
@@ -2405,7 +2586,8 @@ class GwentHandler(BaseHTTPRequestHandler):
         # a match against a person.
         elif re.match(r"^/users/\d+/ai_matches$", path):
             paid = finish_match(uid, int(body["game_id"]), body["mode"], "client",
-                                bool(body["won"]), int(body["rounds_won"]))
+                                bool(body["won"]), int(body["rounds_won"]),
+                                cards_played=int(body.get("cards_played", 0)))
             self.send_json({"status": "ok" if paid else "duplicate"})
 
         #Save accomplishments/quest rewards and progression
@@ -2492,6 +2674,27 @@ class GwentHandler(BaseHTTPRequestHandler):
             save_data(data, uid)
             self.send_json(self.collection_response(new_cards))
 
+        # The mod tells the player's country when signing in; only the continent is kept
+        elif re.match(r"^/users/\d+/region$", path):
+            data["continent"] = continent_of(str(body.get("country", "")))
+            save_data(data, uid)
+            self.send_json({"continent": data["continent"]})
+
+        # Quests — swap one for another, once a day
+        elif re.match(r"^/users/\d+/quests/\d+/abandonment$", path):
+            book = quest_book(data)
+            entry = next((q for q in book["active"] if q["id"] == int(path.split("/")[-2])), None)
+            if entry is None or book["swapped"] == today():
+                self.send_json({"error": "this quest cannot be swapped"}, status=403)
+                return
+            book["active"].remove(entry)
+            book["swapped"] = today()
+            new = add_quest(book, without=entry["quest"])
+            save_data(data, uid)
+            self.send_json({})
+            trigger_broker({"type": "quests", "target_user_id": str(uid),
+                            "quests": [{"quest": user_quest(uid, new)}]}, data)
+
         # Ranked — join the season (the client does this when Ranked is opened)
         elif USE_SQLITE and re.match(r"^/seasons/\d+/leaderboards/\w+/users$", path):
             uid = _extract_uid_from_jwt(self.headers.get("Authorization", ""))
@@ -2502,7 +2705,7 @@ class GwentHandler(BaseHTTPRequestHandler):
                 data = load_data(uid)
                 row, goods = join_season(uid, data)
                 save_data(data, uid)
-            self.send_json(ranking_record(row, ranking_position(row["season"], uid)), status=201)
+            self.send_json(own_ranking_record(row), status=201)
             # The client waits for this, also if there is nothing to give.
             trigger_broker({"type": "season_join", "target_user_id": str(uid),
                             "season_id": row["season"], "goods": goods}, data)
@@ -2513,6 +2716,8 @@ class GwentHandler(BaseHTTPRequestHandler):
             # Extract the caller's user ID from the auth header if present,
             # fallback to a counter-based ID
             auth = self.headers.get("Authorization", "")
+            account_id = _extract_uid_from_jwt(auth)
+            row = ranked_row(account_id) if body.get("type") == "ranked" else None
             with _mm_lock:
                 ticket_id = _mm_next_id
                 _mm_next_id += 1
@@ -2524,47 +2729,15 @@ class GwentHandler(BaseHTTPRequestHandler):
                     "phase": 0,
                     "lobby_id": None,
                     "user_id": ticket_id,  # unique per-ticket user identifier
-                    "account_id": _extract_uid_from_jwt(auth),
+                    "account_id": account_id,
+                    "rank": row["rank"] if row else 1,
+                    "points": row["points"] if row else 0,
+                    "created": time.time(),
                     "last_poll": time.time(),
                 }
                 _mm_tickets[ticket_id] = ticket
 
-                # Pair with someone waiting in the same queue on the same game
-                # version, but not with a client that has gone away.
-                waiting = [t for t in waiting_tickets()
-                           if t["id"] != ticket_id
-                           and t["type"] == ticket["type"]
-                           and t["game_version"] == ticket["game_version"]]
-                if waiting:
-                    other = waiting[0]
-                    for t, opponent in ((ticket, other), (other, ticket)):
-                        points = ranked_points(opponent["account_id"]) if t["type"] == "ranked" else None
-                        _paired_modes[t["account_id"]] = (t["type"], time.time(), points)
-                    lobby_id = _mm_next_id
-                    _mm_next_id += 1
-
-                    # First ticket = HOST (listens); second ticket = CLIENT (connects)
-                    host_key = "host-key-{}".format(other["id"])
-                    client_key = "client-key-{}".format(ticket_id)
-
-                    lobby = {
-                        "id": lobby_id,
-                        "endpoint": "ws://{}:{}".format(MM_HOST_IP, MM_GAME_PORT),
-                        "state": "assigned",
-                        "game_version": ticket["game_version"],
-                        "users": [
-                            {"id": str(other["user_id"]), "access_key": host_key,
-                             "ip": MM_HOST_IP, "platform": "GOG"},
-                            {"id": str(ticket["user_id"]), "access_key": client_key,
-                             "ip": MM_HOST_IP, "platform": "GOG"},
-                        ]
-                    }
-                    _mm_lobbies[lobby_id] = lobby
-
-                    other["phase"] = 1
-                    other["lobby_id"] = lobby_id
-                    ticket["phase"] = 1
-                    ticket["lobby_id"] = lobby_id
+                pair_if_possible(ticket)
 
             resp = {
                 "id": ticket["id"],
@@ -3030,19 +3203,11 @@ class InternalHandler(BaseHTTPRequestHandler):
             try:
                 data = load_data(uid)
                 card_map = {c["id"]: c["card_definition"] for c in data.get("cards", []) if c.get("card_definition")}
-                decks = data.get("decks", [])
-                if not decks:
+                deck = current_deck(data)
+                if not deck:
                     self._send_json(404, {"error": "no decks"})
                     return
-                # Prefer the most recently modified is_current deck — legacy data
-                # has is_current=True on all five starter decks, so first-match
-                # would always return deck 1 ("Mulligan Elves") for everyone.
-                cur = [d for d in decks if d.get("is_current")]
-                if cur:
-                    current_deck = max(cur, key=lambda d: d.get("date_modified") or d.get("date_created") or "")
-                else:
-                    current_deck = decks[0]
-                user_cards = current_deck.get("user_cards", [])
+                user_cards = deck.get("user_cards", [])
                 leader = None
                 cards = []
                 for i, uc in enumerate(user_cards):
@@ -3057,10 +3222,10 @@ class InternalHandler(BaseHTTPRequestHandler):
                 if leader is None:
                     self._send_json(404, {"error": "no leader"})
                     return
-                raw_faction = current_deck.get("faction", "Neutral")
+                raw_faction = deck.get("faction", "Neutral")
                 key = raw_faction.replace(" ", "").replace("-", "").lower()
                 faction = self.FACTION_ALIASES.get(key, raw_faction)
-                battle_deck = {"FactionId": faction, "Leader": leader, "Cards": cards, "Name": current_deck.get("name", "Deck")}
+                battle_deck = {"FactionId": faction, "Leader": leader, "Cards": cards, "Name": deck.get("name", "Deck")}
                 self._send_json(200, battle_deck)
             except Exception as e:
                 print(f"[INTERNAL] user_battle_deck error: {e}")
@@ -3131,7 +3296,8 @@ class InternalHandler(BaseHTTPRequestHandler):
             game_id    = int(body.get("game_id", 0) or 0)
             uid        = body.get("user_id")  # Optional; relay can pass this
             mode, opponent_points = _match_mode(uid, game_id) if uid and game_id else ("unknown", None)
-            if not finish_match(uid, game_id, mode, "relay", won, rounds_won, opponent_points):
+            if not finish_match(uid, game_id, mode, "relay", won, rounds_won, opponent_points,
+                                int(body.get("cards_played", 0))):
                 self._send_json(200, {"status": "duplicate"})
                 return
 
@@ -3153,7 +3319,7 @@ class InternalHandler(BaseHTTPRequestHandler):
                                 "user_id": them["user_id"],
                                 "username": them["username"],
                                 "platform": "GOG",
-                                "player_result": "win" if me["won"] else "lose",
+                                "player_result": "win" if me["won"] else "lose" if them["won"] else "draw",
                             }
                             opps = _recent_opponents.setdefault(me["user_id"], [])
                             # Prepend (most recent first), dedupe, cap at 20

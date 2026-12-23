@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 using Galaxy.Api;
 using GwentWebServiceClient.Services;
 using HarmonyLib;
@@ -128,8 +131,29 @@ namespace GwentBetaRestorationMod.Network
         {
             MelonLogger.Msg("[DirectConnect] signing in.");
             __instance.SignIn(_login.username, _login.user_id);
+            ThreadPool.QueueUserWorkItem(TellRegion);
             return false;
         }
+
+        // For the leaderboard's region tabs. The server keeps the continent only.
+        private static void TellRegion(object state)
+        {
+            try
+            {
+                StringBuilder country = new StringBuilder(16);
+                GetUserDefaultGeoName(country, country.Capacity);
+                using (WebClient web = new WebClient())
+                    web.UploadString(WebAddress + "/users/" + UserId + "/region", "{\"country\":\"" + country + "\"}");
+            }
+            catch (Exception e)
+            {
+                MelonLogger.Warning("[DirectConnect] could not tell the server the region: " + e.Message);
+            }
+        }
+
+        // The country set in Windows, e.g. "DE". Needs Windows 10.
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetUserDefaultGeoName(StringBuilder name, int size);
 
         // https://seawolf-deck.gog.com -> http://server:8448/host/seawolf-deck.gog.com
         private static void UseOurServices(MasterServiceSettings __instance)

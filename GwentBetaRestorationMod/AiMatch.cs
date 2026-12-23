@@ -187,15 +187,28 @@ namespace GwentBetaRestorationMod.Network
         {
             if (!IsOurs(__instance)) return;
             __instance.GameLogId = _gameId;
-            Report(__instance.CombatResult.HumanPlayerResult == CombatResultType.Victory,
-                __instance.GameController.PlayerManager.LocalPlayer.Crowns);
+            Player me = __instance.GameController.PlayerManager.LocalPlayer;
+            Report(__instance.CombatResult.HumanPlayerResult == CombatResultType.Victory, me.Crowns,
+                CardsPlayed(__instance.GameController, me.Id));
         }
 
-        private static void Report(bool won, int roundsWon)
+        /// <summary>For the daily quests "Play 40 cards". Also used for matches between people.</summary>
+        internal static int CardsPlayed(GameController game, EPlayerId player)
+        {
+            int count = 0;
+            foreach (AHistoryEntry entry in game.BattleHistory.Entries)
+            {
+                CardPlayedHistoryEntry played = entry as CardPlayedHistoryEntry;
+                if (played != null && played.PlayerID == player) count++;
+            }
+            return count;
+        }
+
+        private static void Report(bool won, int roundsWon, int cardsPlayed)
         {
             string url = DirectConnect.WebAddress + "/users/" + DirectConnect.UserId + "/ai_matches";
             byte[] body = Encoding.UTF8.GetBytes("{\"game_id\":" + _gameId + ",\"mode\":\"" + _mode + "\",\"won\":" +
-                (won ? "true" : "false") + ",\"rounds_won\":" + roundsWon + "}");
+                (won ? "true" : "false") + ",\"rounds_won\":" + roundsWon + ",\"cards_played\":" + cardsPlayed + "}");
             ulong id = _gameId;
             Thread thread = new Thread(delegate ()
             {
@@ -210,7 +223,7 @@ namespace GwentBetaRestorationMod.Network
                         request.ContentLength = body.Length;
                         using (Stream stream = request.GetRequestStream()) stream.Write(body, 0, body.Length);
                         using (request.GetResponse()) { }
-                        MelonLogger.Msg("[AiMatch] result of " + id + " sent: won=" + won + ", rounds=" + roundsWon + ".");
+                        MelonLogger.Msg("[AiMatch] result of " + id + " sent: won=" + won + ", rounds=" + roundsWon + ", cards=" + cardsPlayed + ".");
                         return;
                     }
                     catch (Exception e)

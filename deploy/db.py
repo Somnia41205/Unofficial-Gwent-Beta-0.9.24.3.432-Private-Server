@@ -277,13 +277,14 @@ def save_ranking(row):
         [row.get(c, 0) if c != "end_goods" else row.get(c) for c in columns])
 
 
-def leaderboard(season):
-    """Everybody who played a ranked match in the season, best first, with their
-    name and position. Equal points share a position."""
+def leaderboard(season, continent=None):
+    """Everybody (from this continent) who played a ranked match in the season, best
+    first, with their name and position. Equal points share a position."""
     rows = [dict(r) for r in _get_conn().execute(
         """SELECT r.*, u.username FROM rankings r JOIN users u ON u.id = r.user_id
            WHERE season=? AND wins + losses + draws > 0
-           ORDER BY points DESC, wins DESC, username""", (int(season),))]
+             AND (? IS NULL OR json_extract(u.data, '$.continent') = ?)
+           ORDER BY points DESC, wins DESC, username""", (int(season), continent, continent))]
     for i, row in enumerate(rows):
         tied = i and row["points"] == rows[i - 1]["points"]
         row["position"] = rows[i - 1]["position"] if tied else i + 1

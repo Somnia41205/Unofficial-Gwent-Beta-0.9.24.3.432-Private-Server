@@ -704,8 +704,24 @@ def send_match_notifications(result, target_user_id=None):
     })
     for tag, goods in packs:
         notifications += _goods_added(ctx, tag, goods, totals)
+    notifications += _quest_notifications(result.get("quests") or [], totals)
 
     _push_all(notifications, target_user_id)
+
+
+def _quest_notifications(quests, currency_totals):
+    """New, advanced and completed ("goods") quests."""
+    out = []
+    for q in quests:
+        ctx, tag = {"user_quest_id": q["quest"]["id"]}, "quest_completed"
+        done = "goods" in q
+        out.append({"type": "quest_completed" if done else "quest_updated",
+                    "context": dict(ctx, tag=tag) if done else ctx,
+                    "payload": {"user_quest": q["quest"]}})
+        if done:
+            out.append(_promise(ctx, tag, q["goods"]))
+            out += _goods_added(ctx, tag, q["goods"], currency_totals)
+    return out
 
 
 def send_season_notifications(payload, target_user_id):
@@ -818,6 +834,13 @@ def notification_trigger_server():
                 threading.Thread(
                     target=push_good_game_notifications,
                     args=(payload, target_uid),
+                    daemon=True,
+                ).start()
+            elif notif_type == "quests":
+                print(f"[BROKER] Trigger quests target={target_uid}: {payload}")
+                threading.Thread(
+                    target=_push_all,
+                    args=(_quest_notifications(payload["quests"], payload.get("currency_totals") or {}), target_uid),
                     daemon=True,
                 ).start()
             elif notif_type in ("season_join", "season_end"):

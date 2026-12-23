@@ -14,6 +14,7 @@ datas = [
     ('deploy/relay.py', '.'),
     ('deploy/db.py', '.'),
     ('deploy/seasons.py', '.'),
+    ('deploy/quests.py', '.'),
     ('deploy/server_host_main.py', '.'),
     ('deploy/server_host_gui.py', '.'),
     # Setup / extraction helpers (so the host can run them from the bundle).

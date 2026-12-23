@@ -47,6 +47,7 @@ REWARDS = [
       for s, ore in (("5", 999), ("6", 7)) for r in range(2, 22)],
     *[_reward("season_end", {"season_id": "6", "rank_id": str(r)},
               [(1, {"item_definitions": [{"id": 1}, {"id": 30150}], **_ore(10)})]) for r in range(2, 22)],
+    *[_reward("quest_complete", {"quest_definition_id": q}, [(1, _ore(40 if q % 2 else 60))]) for q in range(1, 21)],
     _reward("level_up", {"level": 1}, [(1, {})]),
     _reward("level_up", {"level": 2}, [(1, {"item_definitions": [{"id": 1}]})]),
     _reward("level_up", {"level": 3}, [(1, {"cards": [{"amount": 1, "card_rarity": "Legendary", "premium": True}]})]),
@@ -61,6 +62,8 @@ with open(os.path.join(_tmp.name, "rewards.json"), "w", encoding="utf-8-sig") as
 
 import broker  # noqa: E402
 import db  # noqa: E402
+import quests  # noqa: E402
+import relay  # noqa: E402
 import seasons  # noqa: E402
 import server  # noqa: E402
 
@@ -254,6 +257,45 @@ class Queues(Base):
         self.assertIsNone(self.search(self.uid + 1, version="0.9.24-mod")["lobby_id"])
         self.assertIsNotNone(self.search(self.uid + 1)["lobby_id"])
 
+    def ranked(self, uid, rank, points=None, waited=0):
+        """A player with this rank who has been searching for `waited` seconds."""
+        row = {"rank": rank, "points": seasons.RANK_POINTS[rank - 1] if points is None else points}
+        with unittest.mock.patch.object(server, "ranked_row", lambda _: row), \
+                unittest.mock.patch.object(server, "find_opponent", lambda _: None):
+            t = self.search(uid, "ranked")["id"]
+        server._mm_tickets[t]["created"] -= waited
+        return t
+
+    def poll(self, ticket):
+        return call(f"{GAME}/tickets/{ticket}")[1]
+
+    def test_ranked_looks_for_the_same_rank_first(self):
+        near, same = self.ranked(1, 9), self.ranked(2, 10)
+        me = self.poll(self.ranked(3, 10))
+        self.assertEqual(me["lobby_id"], self.poll(same)["lobby_id"])
+        self.assertIsNotNone(me["lobby_id"])
+        self.assertIsNone(self.poll(near)["lobby_id"])
+        self.assertTrue(self.poll(same)["access_key"].startswith("host") and me["access_key"].startswith("client"))
+
+    def test_ranked_range_grows_with_waiting(self):
+        for waited, apart, found in ((0, 1, False), (4, 1, False), (6, 3, True), (6, 4, False), (11, 7, True),
+                                     (11, 8, False), (16, 20, True)):
+            server._mm_tickets.clear()
+            self.ranked(1, 1, waited=waited)
+            self.assertEqual(self.poll(self.ranked(2, 1 + apart))["lobby_id"] is not None, found, (waited, apart))
+
+    def test_ranked_takes_the_closest(self):
+        far, close, closest = self.ranked(1, 20), self.ranked(2, 13), self.ranked(3, 12, points=2010)
+        self.ranked(4, 12, points=2090)
+        me = self.poll(self.ranked(5, 12, points=2000, waited=16))
+        self.assertEqual(me["lobby_id"], self.poll(closest)["lobby_id"])
+        self.assertIsNone(server._mm_tickets[far]["lobby_id"])
+        self.assertIsNone(server._mm_tickets[close]["lobby_id"])
+
+    def test_nobody_meets_themselves(self):
+        self.search(self.uid)
+        self.assertIsNone(self.search(self.uid)["lobby_id"])
+
     def test_nobody_meets_a_client_that_has_gone(self):
         gone = self.search(self.uid)
         server._mm_tickets[gone["id"]]["last_poll"] -= 60
@@ -289,6 +331,7 @@ class Ranked(Base):
         con.execute("DELETE FROM rankings")
         con.commit()
         con.close()
+        server._game_finish_pairs.clear()   # these tests use the current second as game_id
         server._rank_ready.clear()
         server._last_seen.clear()
         self.now = 202612
@@ -310,6 +353,13 @@ class Ranked(Base):
     def points(self, value, uid=None, rank=None):
         db.save_ranking({**self.row(uid), "points": value, "rank": rank or seasons.rank_for(value)})
         db.save_data(self.data(uid), uid or self.uid)   # commits
+
+    def pair(self):
+        """The two players find each other, however far apart they are."""
+        server._mm_tickets.clear()
+        first = call(GAME + "/tickets", {"type": "ranked"}, uid=self.uid)[1]
+        server._mm_tickets[first["id"]]["created"] -= 60
+        self.assertIsNotNone(call(GAME + "/tickets", {"type": "ranked"}, uid=self.uid + 1)[1]["lobby_id"])
 
     def test_calendar(self):
         at = lambda *a: seasons.season_at(datetime(*a, tzinfo=timezone.utc))
@@ -365,6 +415,39 @@ class Ranked(Base):
         public = call(f"{DIRECT}/host/seawolf-rankings.gog.com/users/{self.uid}/public")[1]
         self.assertEqual(public["current_season"], {"rank_id": 2, "season_id": 202612})
 
+    def test_regions(self):
+        self.assertEqual([server.continent_of(c) for c in ("de", "US", "JP", "AU", "BR", "ZA", "", "??")],
+                         ["EU", "NA", "AS", "OC", "SA", "AF", "Unknown", "Unknown"])
+        every = [c for countries in server.CONTINENTS.values() for c in countries]
+        self.assertEqual(len(every), len(set(every)))
+        for u, country, points in ((self.uid, "DE", 1000), (self.uid + 1, "US", 2000), (self.uid + 2, "FR", 3000)):
+            db.save_user({"id": u, "username": f"p{u}"})
+            call(f"{DIRECT}/users/{u}/region", {"country": country})
+            self.assertNotIn(country, json.dumps(self.data(u)))
+            self.join(u)
+            self.play(u, uid=u)
+            self.points(points, u)
+        board = lambda query: [(r["position"], r["username"], r["continent"]) for r in call(
+            f"{DIRECT}/seasons/202612/leaderboards/all_platforms/users?{query}page=1&limit=7")[1]["items"]]
+        a, b, c = (f"p{self.uid + i}" for i in range(3))
+        self.assertEqual(board(""), [("1", c, "EU"), ("2", b, "NA"), ("3", a, "EU")])
+        self.assertEqual(board("continent=EU&"), [("1", c, "EU"), ("2", a, "EU")])
+        self.assertEqual(board("continent=OC&"), [])
+        mine = call(f"{DIRECT}/seasons/202612/users/{self.uid}")[1]
+        self.assertEqual((mine["position"], mine["continental_position"], mine["username"]), ("3", "2", a))
+
+    def test_profile_counts_wins_by_faction(self):
+        self.set(decks=[{"id": 1, "faction": "NorthernRealms", "is_current": True}])
+        self.join()
+        self.play(1)
+        self.play(2, won=False)
+        self.finish(3)                  # friend match
+        self.set(decks=[{"id": 1, "faction": "Skellige", "is_current": True}])
+        self.play(4)
+        public = call(f"{DIRECT}/host/seawolf-profile.gog.com/users/{self.uid}/public")[1]
+        self.assertEqual({k: v for k, v in public["stats"]["wins"].items() if v}, {"NorthernKingdom": 1, "Skellige": 1})
+        self.assertEqual(len(public["stats"]["wins"]), 5)
+
     def test_points_never_below_zero_and_casual_does_not_count(self):
         self.join()
         self.play(10, rounds=0, won=False)
@@ -381,11 +464,25 @@ class Ranked(Base):
         for u, points in ((self.uid, 1000), (self.uid + 1, 1500)):
             self.join(u)
             self.points(points, u)
-            call(GAME + "/tickets", {"type": "ranked"}, uid=u)
+        self.pair()
         game = int(time.time())
         self.finish(game)
         self.finish(game, rounds=0, won=False, uid=self.uid + 1)
         self.assertEqual((self.row()["points"], self.row(self.uid + 1)["points"]), (1060, 1440))
+
+    def test_draw_between_two_people(self):
+        self.assertEqual([relay.match_winners(w) for w in (1, 2, 3)], [(True, False), (False, True), (False, False)])
+        for u, points in ((self.uid, 1000), (self.uid + 1, 1500)):
+            self.join(u)
+            self.points(points, u)
+        self.pair()
+        game = int(time.time())     # once: both report the same match
+        for u in (self.uid, self.uid + 1):
+            self.finish(game, rounds=2, won=False, uid=u)
+            row = self.row(u)
+            self.assertEqual((row["points"], row["wins"], row["draws"], self.data(u)["wins_today"]),
+                             (1000 if u == self.uid else 1500, 0, 1, 0))
+        self.assertEqual(call(f"{GAME}/users/{self.uid}/opponents")[1]["items"][0]["player_result"], "draw")
 
     def test_ai_matches_can_be_switched_off(self):
         def settings(text):
@@ -401,13 +498,12 @@ class Ranked(Base):
         self.play(41)
         self.assertEqual((self.row()["points"], self.row()["wins"], self.data()["experience"] - xp), (50, 1, 150))
         self.assertEqual((sent[-1]["season"]["score_from"], sent[-1]["season"]["score_to"]), (50, 50))
-        call(GAME + "/tickets", {"type": "ranked"}, uid=self.uid)       # people still count
-        call(GAME + "/tickets", {"type": "ranked"}, uid=self.uid + 1)
+        self.pair()                                                     # people still count
         self.finish(int(time.time()))
-        self.assertEqual(self.row()["points"], 100)
+        self.assertEqual(self.row()["points"], 99)             # the other one has 0
         settings("{oops")
         self.play(42)
-        self.assertEqual(self.row()["points"], 150)
+        self.assertEqual(self.row()["points"], 149)
 
     def test_season_end_pays_once_and_the_next_starts_with_half(self):
         self.set(ranked_items=[])
@@ -468,6 +564,112 @@ class Ranked(Base):
         self.assertEqual([(n["type"], n["context"].get("tag"), n["context"]["season_id"]) for n in got],
                          [("reward_promise", "season_ended_reward", 202612), ("season_ended", None, 202612),
                           ("currencies_added", "season_ended_reward", 202612)])
+
+
+class Quests(Base):
+    def setUp(self):
+        super().setUp()
+        self.day = "2026-12-23"
+        patch = unittest.mock.patch.object(server, "today", lambda: self.day)
+        patch.start()
+        self.addCleanup(patch.stop)
+        server._rank_ready.clear()
+        server._last_seen.clear()
+        server._quests_checked.clear()
+
+    def fetch(self):
+        return call(f"{DIRECT}/users/{self.uid}/quests?state=active")[1]["items"]
+
+    def give(self, *numbers, faction="Skellige"):
+        self.set(quests={"active": [{"id": 100 + n, "quest": n, "value": 0, "date": "2026-12-23T00:00:00+00:00"}
+                                    for n in numbers], "granted": self.day, "swapped": ""},
+                 decks=[{"id": 1, "faction": "Monster"}, {"id": 2, "faction": faction, "is_current": True}])
+
+    def values(self):
+        return {q["quest"]: q["value"] for q in self.data()["quests"]["active"]}
+
+    def play(self, game_id, won=True, mode="quick", cards=0):
+        call(f"{DIRECT}/users/{self.uid}/ai_matches",
+             {"game_id": game_id, "mode": mode, "won": won, "rounds_won": 2 if won else 0, "cards_played": cards})
+
+    def test_definitions(self):
+        items = call(DIRECT + "/quest_definitions")[1]["items"]
+        self.assertEqual([d["id"] for d in items], list(range(1, 21)))
+        for d in items:     # what the client can describe (DailyQuestObjective.ApplyFilters)
+            f = d["objective_definitions"][0]["filters"]
+            self.assertTrue(all(len(v) == 1 for v in f.values()))
+            self.assertIn(f.get("game_types", ["ranked"]), [["ranked"]])
+
+    def test_one_a_day_up_to_three_of_different_kinds(self):
+        for day, count in (("23", 1), ("23", 1), ("24", 2), ("25", 3), ("26", 3)):
+            self.day = "2026-12-" + day
+            self.assertEqual(len(self.fetch()), count)
+        kinds = {(q["quest_definition"]["id"] - 1) // 2 for q in self.fetch()}
+        self.assertEqual((len(kinds), len({q["id"] for q in self.fetch()})), (3, 3))
+        for _ in range(200):
+            self.assertNotIn(quests.pick([1, 5, 12], without=9), (1, 2, 5, 6, 11, 12, 9, 10))
+
+    def test_what_counts(self):
+        self.give(1, 7, 19)                                 # play 5; win 3 ranked; win 1 as Skellige
+        self.play(1, won=False)
+        self.assertEqual(self.values(), {1: 1, 7: 0, 19: 0})
+        self.play(2, mode="ranked")
+        self.assertEqual(self.values(), {1: 2, 7: 1})       # 19 is completed
+        self.play(2, mode="ranked")                         # reported twice
+        self.finish(3)                                      # friend match
+        self.assertEqual(self.values(), {1: 2, 7: 1})
+        self.give(12, 9, faction="Skellige")
+        self.play(4, cards=25)
+        self.assertEqual(self.values(), {12: 0, 9: 25})     # other faction
+        self.give(15, faction="NorthernRealms")
+        self.play(5)
+        self.assertEqual(self.values(), {})
+
+    def test_pays_once(self):
+        self.give(9)
+        for i in range(3):
+            self.play(10 + i, won=False, cards=15)
+        self.assertEqual((self.amount(1), self.values()), (1000 + 40, {}))
+        self.assertEqual([[q["quest"]["user_quest_objectives"][0]["current_value"] for q in s["quests"]] for s in sent],
+                         [[15], [30], [40]])
+        self.assertEqual(sent[2]["quests"][0]["goods"]["currencies"], [{"id": 1, "amount": 40}])
+        self.play(13, won=False, cards=15)
+        self.assertEqual((sent[3]["quests"], self.amount(1)), ([], 1040))
+
+    def test_swap_once_a_day(self):
+        self.give(1, 5)
+        swap = lambda n: call(f"{DIRECT}/users/{self.uid}/quests/{n}/abandonment", {})[0]
+        self.assertEqual((swap(999), swap(101)), (403, 200))
+        now = [q["id"] for q in self.fetch()]
+        self.assertEqual((len(now), 101 in now, 105 in now), (2, False, True))
+        self.assertEqual(sent[-1]["quests"][0]["quest"]["id"], now[1])
+        self.assertEqual(swap(105), 403)
+        self.day = "2026-12-24"
+        self.assertEqual(swap(105), 200)
+
+    def test_new_day_while_playing(self):
+        self.fetch()
+        server._rank_ready.add(self.uid)
+        server._last_seen[self.uid] = time.time()
+        server.grant_quests_to_online_players()
+        self.assertEqual(sent, [])
+        self.day = "2026-12-24"
+        for _ in range(2):
+            server.grant_quests_to_online_players()
+        self.assertEqual((len(sent), len(self.data()["quests"]["active"])), (1, 2))
+
+    def test_what_the_client_is_told(self):
+        self.give(1, 19)
+        self.play(20)
+        got = []
+        with unittest.mock.patch.object(broker, "push_notification", lambda n, target_user_id=None: got.append(n)), \
+                unittest.mock.patch.object(broker.time, "sleep"):
+            broker.send_match_notifications(json.loads(json.dumps(sent[0])), "1")
+        mine = [(n["type"], n["context"].get("tag")) for n in got if "user_quest_id" in n["context"]]
+        self.assertEqual(mine, [("quest_updated", None), ("quest_completed", "quest_completed"),
+                                ("reward_promise", "quest_completed"), ("currencies_added", "quest_completed")])
+        self.assertEqual([n["payload"]["user_quest"]["state"] for n in got if "user_quest" in n["payload"]],
+                         ["active", "complete"])
 
 
 class Challenges(Base):

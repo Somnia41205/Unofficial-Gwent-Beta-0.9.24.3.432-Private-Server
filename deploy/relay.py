@@ -736,7 +736,7 @@ TARGET_ALL_PLAYERS2  = 0x03  # observed in the wild as broadcast
 
 
 def trigger_broker_profile_progress(rounds_won: int = 1, game_id: int = 0,
-                                    user_id: str = None, won: bool = None):
+                                    user_id: str = None, won: bool = None, cards_played: int = 0):
     """Notify server.py of a regular match win so it can update XP/crowns in data.json
     and then trigger broker.py to push a profile_progress notification.
     Calls the /internal/game_finish endpoint on server.py (HTTP, no TLS, port 8444).
@@ -744,7 +744,7 @@ def trigger_broker_profile_progress(rounds_won: int = 1, game_id: int = 0,
     user_id: GOG user ID string to target the correct per-user data file.
     """
     try:
-        body = {"rounds_won": rounds_won, "game_id": game_id}
+        body = {"rounds_won": rounds_won, "game_id": game_id, "cards_played": cards_played}
         if won is not None:
             body["won"] = bool(won)
         if user_id:
@@ -768,13 +768,20 @@ def trigger_broker_profile_progress(rounds_won: int = 1, game_id: int = 0,
         log.warning("GAME FINISH trigger failed: %s", e)
 
 
+def match_winners(winner):
+    """(P1 won, P2 won) from the reported winner: 1=P1, 2=P2, 3=both, which is a draw
+    and a win for nobody."""
+    return winner == 1, winner == 2
+
+
 async def _fire_game_finish_from_crowns(init_tracker, game_id, game_id_str,
-                                        p1c, p1_won, p2c, p2_won):
+                                        p1c, p1_won, p2c, p2_won, p1_cards, p2_cards):
     """Inject GameFinished to both clients and fire the per-player game_finish
     trigger using AUTHORITATIVE crown counts reported by the mod.
 
     p1c / p2c : final crowns (= rounds won, 0/1/2) for slot P1 / P2.
-    p1_won / p2_won : whether that slot won the match (from the Winner bitflag).
+    p1_won / p2_won : whether that slot won the match; neither in a draw.
+    p1_cards / p2_cards : how many cards that slot played, for the daily quests.
     Slot P1 maps to service_id_1, slot P2 maps to service_id_2.
     """
     await asyncio.sleep(0.5)  # let the last game action reach both clients first
@@ -805,9 +812,9 @@ async def _fire_game_finish_from_crowns(init_tracker, game_id, game_id_str,
     sid2 = str(init_tracker.get('service_id_2', ''))
     # P1 -> service_id_1, P2 -> service_id_2. rounds_won = that player's crowns.
     await _loop.run_in_executor(
-        None, trigger_broker_profile_progress, p1c, game_id, sid1, p1_won)
+        None, trigger_broker_profile_progress, p1c, game_id, sid1, p1_won, p1_cards)
     await _loop.run_in_executor(
-        None, trigger_broker_profile_progress, p2c, game_id, sid2, p2_won)
+        None, trigger_broker_profile_progress, p2c, game_id, sid2, p2_won, p2_cards)
 
 
 async def pipe(src, dst, label, dst_ctr: dict, src_ctr: dict, init_tracker: dict,
@@ -1010,16 +1017,15 @@ async def pipe(src, dst, label, dst_ctr: dict, src_ctr: dict, init_tracker: dict
                             if do_trigger:
                                 game_id = init_tracker.get('game_id', 0)
                                 game_id_str = str(game_id)
-                                # winner bitflag: P1 won if bit 1 set, P2 if bit 2 set.
-                                p1_won = bool(winner & 1)
-                                p2_won = bool(winner & 2)
+                                p1_won, p2_won = match_winners(winner)
                                 log.info("%s CrownsReport: P1=%d(won=%s) P2=%d(won=%s) game_id=%s",
                                          label, p1c, p1_won, p2c, p2_won, game_id_str)
                                 # Fire as a background task so this pipe keeps
                                 # draining/ACKing while the 0.5s settle delay runs.
                                 asyncio.ensure_future(_fire_game_finish_from_crowns(
                                     init_tracker, game_id, game_id_str,
-                                    p1c, p1_won, p2c, p2_won))
+                                    p1c, p1_won, p2c, p2_won,
+                                    int(crowns.get('c1', 0)), int(crowns.get('c2', 0))))
                             else:
                                 log.info("%s CrownsReport ignored (game_finish already triggered)", label)
                     except (ValueError, IndexError, UnicodeDecodeError, KeyError) as e:
