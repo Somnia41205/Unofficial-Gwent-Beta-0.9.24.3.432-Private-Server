@@ -47,7 +47,13 @@ REWARDS = [
       for s, ore in (("5", 999), ("6", 7)) for r in range(2, 22)],
     *[_reward("season_end", {"season_id": "6", "rank_id": str(r)},
               [(1, {"item_definitions": [{"id": 1}, {"id": 30150}], **_ore(10)})]) for r in range(2, 22)],
-    *[_reward("quest_complete", {"quest_definition_id": q}, [(1, _ore(40 if q % 2 else 60))]) for q in range(1, 21)],
+    *[_reward("quest_complete", {"quest_definition_id": q}, [(1, _ore(40 if q % 2 else 60))]) for q in range(1, 24)],
+    # Arena, like the original: ore in a range, and a card for all nine wins
+    *[_reward("quest_complete_optional_objective", {"quest_objective_definition_id": 1000001, "value": wins},
+              [(1, {"item_definitions": [{"id": 1}]}),
+               (1, {"currencies": [{"id": 1, "amount": 100 + wins, "min_amount": 100 + wins, "max_amount": 110 + wins, "step": 5}]}),
+               *([(0.5, {"cards": [{"amount": 1, "card_rarity": "Legendary", "premium": False}]})] if wins == 9 else [])],
+              slots=3) for wins in range(10)],
     _reward("level_up", {"level": 1}, [(1, {})]),
     _reward("level_up", {"level": 2}, [(1, {"item_definitions": [{"id": 1}]})]),
     _reward("level_up", {"level": 3}, [(1, {"cards": [{"amount": 1, "card_rarity": "Legendary", "premium": True}]})]),
@@ -60,6 +66,7 @@ REWARDS = [
 with open(os.path.join(_tmp.name, "rewards.json"), "w", encoding="utf-8-sig") as f:
     json.dump({"items": REWARDS}, f)
 
+import arena  # noqa: E402
 import broker  # noqa: E402
 import db  # noqa: E402
 import quests  # noqa: E402
@@ -590,21 +597,22 @@ class Quests(Base):
 
     def play(self, game_id, won=True, mode="quick", cards=0):
         call(f"{DIRECT}/users/{self.uid}/ai_matches",
-             {"game_id": game_id, "mode": mode, "won": won, "rounds_won": 2 if won else 0, "cards_played": cards})
+             {"game_id": game_id, "mode": mode, "won": won, "rounds_won": 2 if won else 0, "cards_played": [1] * cards})
 
     def test_definitions(self):
         items = call(DIRECT + "/quest_definitions")[1]["items"]
-        self.assertEqual([d["id"] for d in items], list(range(1, 21)))
+        self.assertEqual([d["id"] for d in items], list(range(1, 24)))
         for d in items:     # what the client can describe (DailyQuestObjective.ApplyFilters)
             f = d["objective_definitions"][0]["filters"]
-            self.assertTrue(all(len(v) == 1 for v in f.values()))
-            self.assertIn(f.get("game_types", ["ranked"]), [["ranked"]])
+            self.assertTrue(all(len(v) == 1 for k, v in f.items() if k != "quest_id"))
+            self.assertIn(f.get("game_types", ["ranked"]), [["ranked"], ["arena"]])
+            self.assertEqual(f.get("quest_id", 1000000), 1000000)
 
     def test_one_a_day_up_to_three_of_different_kinds(self):
         for day, count in (("23", 1), ("23", 1), ("24", 2), ("25", 3), ("26", 3)):
             self.day = "2026-12-" + day
             self.assertEqual(len(self.fetch()), count)
-        kinds = {(q["quest_definition"]["id"] - 1) // 2 for q in self.fetch()}
+        kinds = {quests.group(q["quest_definition"]["id"]) for q in self.fetch()}
         self.assertEqual((len(kinds), len({q["id"] for q in self.fetch()})), (3, 3))
         for _ in range(200):
             self.assertNotIn(quests.pick([1, 5, 12], without=9), (1, 2, 5, 6, 11, 12, 9, 10))
@@ -624,6 +632,9 @@ class Quests(Base):
         self.give(15, faction="NorthernRealms")
         self.play(5)
         self.assertEqual(self.values(), {})
+        self.give(3, 11, 2, 6, 10, 22, faction="Monster")   # ranked; as Monsters; play 10; win 5; cards; win 3 in the Arena
+        self.play(6, mode="arena", cards=9)
+        self.assertEqual(self.values(), {3: 0, 11: 0, 2: 1, 6: 1, 10: 9, 22: 1})
 
     def test_pays_once(self):
         self.give(9)
@@ -670,6 +681,215 @@ class Quests(Base):
                                 ("reward_promise", "quest_completed"), ("currencies_added", "quest_completed")])
         self.assertEqual([n["payload"]["user_quest"]["state"] for n in got if "user_quest" in n["payload"]],
                          ["active", "complete"])
+
+
+class Arena(Base):
+    TICKET = 1000000
+
+    def setUp(self):
+        super().setUp()
+        server._pairings.clear()
+        server._mm_tickets.clear()
+        cards = {tier: range(1000 * tier, 1000 * tier + 12) for tier in (1, 2, 4, 8)}
+        tiers = {card: tier for tier, ids in cards.items() for card in ids}
+        for name, value in (("_tier_map", {**tiers, **{spy: 4 for spy in arena.SPIES}}),
+                            ("_faction_map", {card: 8 for card in tiers})):
+            patch = unittest.mock.patch.object(server, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def use(self):
+        """Buy a ticket and use it, as the client does."""
+        self.buy(self.TICKET)
+        return self.start()
+
+    def start(self):
+        return call(f"{DIRECT}/users/{self.uid}/items/638700000000000000/consumption", {"quest_definition_id": 1000000})
+
+    def decks(self, path="", body=None):
+        return call(f"{DIRECT}/users/{self.uid}/quest_decks{path}", body)
+
+    def draft(self):
+        """Take the first card each time. Returns everything that was on offer."""
+        deck, offers = self.decks("", {"type": "arena"})[1]["id"], []
+        status = self.decks(f"/{deck}/building")[1]
+        while status["actions"]:
+            step = status["actions"][0]
+            offers.append([c["id"] for c in step["current_step"]["choice"]])
+            status = self.decks(f"/{deck}/building/actions/select_card_definition",
+                                {"step_id": step["current_step_id"],
+                                 "step_params": {"card_definition_ids": offers[-1][:1]}})[1]
+        return offers
+
+    def play(self, game_id, won=True, rounds=None, cards=()):
+        call(f"{DIRECT}/users/{self.uid}/ai_matches",
+             {"game_id": game_id, "mode": "arena", "won": won, "rounds_won": 2 * won if rounds is None else rounds,
+              "cards_played": list(cards), "opponent": f"AI {game_id}"})
+
+    def run_(self):
+        r = self.data()["arena"]
+        return r["wins"], r["losses"], r["state"]
+
+    def beaten(self, page=1):
+        url = f"{DIRECT}/users/{self.uid}/opponents?game_type=arena&unique=0&result=1&page={page}&limit=20"
+        return [o["username"] for o in call(url)[1]["items"]]
+
+    def test_ticket(self):
+        products = call(DIRECT + "/platforms/GOG/products")[1]
+        self.assertEqual([(p["category"]["id"], p["prices"][0]["price"]) for p in products["items"]],
+                         [("CardPacks", 100), ("Gems", 100), ("ArenaTickets", 150)])
+        self.assertEqual(self.start()[0], 404)
+        self.buy(self.TICKET)
+        self.assertEqual(self.amount(1), 850)
+        owned = [i["item_definition"] for i in call(f"{DIRECT}/users/{self.uid}/items")[1]["items"] if i["id"] < 20000]
+        self.assertEqual([d["item_template"]["category"] for d in owned], ["ArenaTicket"])
+        self.assertIn(owned[0], call(DIRECT + "/item_definitions")[1]["items"])
+        code, r = self.start()
+        self.assertEqual((code, self.data()["inventory"]), (200, {}))
+        self.assertEqual(self.start(), (200, r))        # the answer got lost: still the same run
+        self.assertEqual(sent[0]["quests"][0]["quest"]["id"], r["user_quest_id"])
+
+    def test_the_run_is_an_active_quest(self):
+        run = self.use()[1]["user_quest_id"]
+        for q in (call(f"{DIRECT}/users/{self.uid}/quests?state=active")[1]["items"][-1],
+                  call(f"{DIRECT}/users/{self.uid}/quests/{run}")[1]):
+            self.assertEqual((q["id"], q["state"], q["quest_definition"]), (run, "active", {"id": 1000000, "type": "arena"}))
+            self.assertEqual([(o["current_value"], o["quest_objective_definition"]["value"],
+                               o["quest_objective_definition"]["filters"]["player_results"])
+                              for o in q["user_quest_objectives"]], [(0, 3, ["Lose"]), (0, 9, ["Win"])])
+
+    def test_draft(self):
+        run = self.use()[1]["user_quest_id"]
+        first = self.decks(f"/{run}/building")
+        self.assertEqual(self.decks(f"/{run}/building"), first)     # no new cards by asking again
+        wrong = {"step_id": 1, "step_params": {"card_definition_ids": [99900]}}
+        self.assertEqual(self.decks(f"/{run}/building/actions/select_card_definition", wrong)[0], 400)
+        offers = self.draft()
+        tiers = [{server._tier_map[c // 100] for c in o} for o in offers]
+        self.assertEqual((len(offers), {len(t) for t in tiers}, tiers[-1]), (27, {1}, {1}))
+        self.assertEqual([len({c // 100 for c in o}) for o in offers], [4] * 26 + [3])
+        self.assertFalse(arena.SPIES & {c // 100 for o in offers for c in o})
+        [deck] = self.decks(f"?user_quest_id={run}")[1]["items"]
+        self.assertEqual((deck["state"], deck["user_quest_id"], [c["id"] for c in deck["card_definitions"]]),
+                         ("ready", run, [o[0] for o in offers]))
+
+    def test_how_often_colours_come(self):
+        pool = server.arena_pool()
+        picks = [arena.offer(pool, 0) for _ in range(6000)]
+        share = lambda tier: sum(server._tier_map[p[0] // 100] == tier for p in picks) / len(picks)
+        for tier, expected in ((8, 7 / 26), (4, 9 / 26), (2, 10 / 26)):
+            self.assertAlmostEqual(share(tier), expected, delta=0.03)
+        self.assertAlmostEqual(sum(c % 100 for p in picks for c in p) / 24000, 0.25, delta=0.02)
+
+    def test_nine_wins(self):
+        self.set(ranked_items=[], crown_pieces_today=1, crown_pieces_date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                 quests={"active": [{"id": 5, "quest": 21, "value": 0, "date": "2026-12-23T00:00:00+00:00"}],
+                         "granted": "", "swapped": ""})
+        run = self.use()[1]["user_quest_id"]
+        self.draft()
+        before = self.amount(1)
+        for n in range(10):
+            self.play(7000 + n, won=n != 4, cards=[132215] if n == 2 else [1])
+            if n < 9:
+                self.assertEqual(self.data()["inventory"], {"1": 1} if n >= 2 else {})     # a level, no Arena reward yet
+        self.assertEqual(self.run_(), (9, 1, "complete"))
+        d = self.data()
+        self.assertEqual((d["crown_pieces_today"], d["wins_today"]), (1, 0))
+        self.assertEqual(d["experience"], 9 * 150 + 25)
+        self.assertEqual(sorted(d["ranked_items"]), [28000, 38000, 48000])
+        card = d["cards"][-1]["card_definition"]
+        self.assertEqual((card["rarity"], card["premium"]), (8, True))
+        arena_change, quest_21 = sent[-1]["quests"]
+        self.assertEqual((arena_change["quest"]["id"], arena_change["quest"]["state"]), (run, "complete"))
+        ore = arena_change["goods"]["currencies"][0]["amount"]
+        self.assertIn(ore, (109, 114, 119))
+        self.assertEqual(self.amount(1) - before, ore + 40)
+        self.assertEqual([i["item_def_id"] for i in arena_change["goods"]["items"]], [1, 38000, 28000, 48000])
+        self.assertEqual(quest_21["quest"]["state"], "complete")
+        self.assertEqual(self.beaten()[:2], ["AI 7009", "AI 7008"])
+        self.assertEqual((len(self.beaten()), self.beaten(page=2)), (9, []))
+        # it stays readable for a client that missed the message, but it is over
+        self.assertEqual(call(f"{DIRECT}/users/{self.uid}/quests/{run}")[1]["state"], "complete")
+        self.assertEqual(self.decks(f"?user_quest_id={run}")[1]["items"], [])
+        self.play(7100)
+        self.assertEqual((self.run_(), sent[-1]["quests"]), ((9, 1, "complete"), []))
+        self.assertNotEqual(self.use()[1]["user_quest_id"], run)
+        self.assertEqual((self.run_(), self.beaten()), ((0, 0, "active"), []))
+
+    def test_three_losses_and_draws(self):
+        self.use()
+        self.play(7200, won=False, rounds=2)        # a draw
+        self.assertEqual((self.run_(), sent[-1]["quests"][0]["quest"]["state"]), ((0, 0, "active"), "active"))
+        self.play(7201)
+        for n in (2, 3, 4):
+            self.play(7200 + n, won=False, rounds=1)
+        self.assertEqual(self.run_(), (1, 3, "complete"))
+        goods = sent[-1]["quests"][0]["goods"]
+        self.assertEqual([i["item_def_id"] for i in goods["items"]], [1])       # not enough wins for the border
+        self.assertIn(goods["currencies"][0]["amount"], (101, 106, 111))
+
+    def test_items_are_only_for_who_misses_them(self):
+        self.use()
+        self.set(arena={**self.data()["arena"], "wins": 8, "gaunter": True})
+        self.play(7300)
+        self.assertEqual([i["item_def_id"] for i in sent[-1]["quests"][0]["goods"]["items"]], [1])
+
+    def test_giving_up(self):
+        run = self.use()[1]["user_quest_id"]
+        self.set(arena={**self.data()["arena"], "wins": 4, "gaunter": True}, ranked_items=[],
+                 quests={"active": [{"id": 5, "quest": 21, "value": 0, "date": "2026-12-23T00:00:00+00:00"}],
+                         "granted": "", "swapped": ""})
+        give_up = lambda: call(f"{DIRECT}/users/{self.uid}/quests/{run}/abandonment", {})[0]
+        self.assertEqual((give_up(), self.run_()), (200, (4, 0, "abandoned")))
+        [change] = sent[-1]["quests"]
+        self.assertEqual((change["quest"]["state"], [i["item_def_id"] for i in change["goods"]["items"]]), ("abandoned", [1]))
+        self.assertEqual((give_up(), self.data()["inventory"]), (403, {"1": 1}))
+        self.assertEqual(self.data()["quests"]["active"][0]["value"], 0)
+
+    def test_between_two_people(self):
+        self.use()
+        self.draft()
+        search = lambda uid: call(GAME + "/tickets", {"type": "arena", "game_version": "1"}, uid=uid)[1]
+        with unittest.mock.patch.object(server, "find_opponent", lambda _: None):
+            for uid, wins in ((self.uid + 1, 7), (self.uid + 2, 1)):
+                server.save_data({**server.load_data(str(uid)), "arena": {"wins": wins, "state": "active"}}, str(uid))
+                search(uid)
+        self.assertIsNotNone(search(self.uid)["lobby_id"])
+        self.assertEqual(server._pairings[self.uid]["opponent"], self.uid + 2)      # 0 and 1 wins are closer than 0 and 7
+        with unittest.mock.patch.object(relay, "SERVER_PORT", int(INTERNAL.rsplit(":", 1)[1])):
+            deck = json.loads(relay.fetch_battle_deck_from_server(self.uid))
+            self.assertIsNone(relay.fetch_battle_deck_from_server(self.uid + 5))    # has no deck at all
+        self.assertEqual((len(deck["Cards"]), deck["FactionId"]), (26, 8))
+        drafted = [c["id"] for c in self.decks("?user_quest_id=1")[1]["items"][0]["card_definitions"]]
+        self.assertEqual([c["TemplateId"] * 100 + c["IsPremium"] for c in [*deck["Cards"], deck["Leader"]]], drafted)
+        server._pairings[self.uid]["opponent"] = self.uid + 1       # who has an account
+        self.finish(int(time.time()))
+        self.assertEqual((self.run_(), self.beaten()), ((1, 0, "active"), [f"p{self.uid + 1}"]))
+
+    def test_deck_for_the_ai(self):
+        deck = call(DIRECT + "/arena/opponent")[1]
+        self.assertEqual((len(deck["Cards"]), server._tier_map[deck["Leader"]["TemplateId"]]), (26, 1))
+
+    def test_no_arena_without_card_data(self):
+        with unittest.mock.patch.object(server, "_tier_map", {}):
+            self.assertEqual(len(call(DIRECT + "/platforms/GOG/products")[1]["items"]), 2)
+            self.assertEqual(self.buy(self.TICKET)[0], 404)
+
+    def test_what_the_client_is_told(self):
+        self.use()
+        self.set(arena={**self.data()["arena"], "wins": 8})
+        self.play(7400)
+        got = []
+        with unittest.mock.patch.object(broker, "push_notification", lambda n, target_user_id=None: got.append(n)), \
+                unittest.mock.patch.object(broker.time, "sleep"):
+            broker.send_match_notifications(json.loads(json.dumps(sent[-1])), "1")
+        mine = [n for n in got if n["context"].get("user_quest_id") == self.data()["arena"]["id"]]
+        self.assertEqual([n["type"] for n in mine],
+                         ["quest_completed", "reward_promise", "currencies_added", "items_added", "cards_added"])
+        self.assertEqual(mine[1]["payload"], {"items_added": 1, "currencies_added": 1, "cards_added": 1})
+        self.assertTrue(all(n["context"]["tag"] == "quest_completed" for n in mine))
+        card = mine[4]["payload"]["cards_added"][0]["card_definition"]
+        self.assertEqual(card["card_template"]["id"], card["id"] // 100)
 
 
 class Challenges(Base):

@@ -12,6 +12,7 @@ import random
 from datetime import datetime, timezone
 import xml.etree.ElementTree as ET
 
+import arena
 import quests
 import seasons
 
@@ -95,7 +96,7 @@ def _user_data_path(user_id):
 # ---------------------------------------------------------------------------
 _mm_tickets = {}   # { ticket_id: {id, game_version, type, platform, phase, lobby_id, user_id} }
 _mm_lobbies = {}   # { lobby_id: {id, endpoint, state, users:[{id,access_key,ip},...]} }
-_paired_modes = {}  # { account_id: (ticket type, unix time paired, opponent's ranked points or None) }
+_pairings = {}     # { account_id: {type, time, opponent: account_id, points: the opponent's, None if not ranked} }
 _mm_next_id = 1
 MM_TICKET_TIMEOUT = 10  # a client polls its ticket every 2 s; without polls it is gone
 _mm_lock = __import__("threading").Lock()
@@ -254,8 +255,9 @@ _gg_sent_games = set()
 # Card pool cache: {rarity: [template_id, ...]}
 _card_pool = None
 
-# Faction lookup: {template_id: faction_int}
+# Faction and tier (arena.py) lookup: {template_id: int}
 _faction_map = {}
+_tier_map = {}
 
 # Maps FactionId integer values (from XML) to GOG wire strings used in API responses.
 # These are NOT the C# enum names — Monsters → "Monster", NorthernRealms → "NorthernKingdom"
@@ -600,12 +602,14 @@ def make_starter_decks(cards, user_id):
 
 
 def load_card_pool():
-    """Parse card templates and group by rarity. Returns {rarity: [templateId, ...]}"""
-    global _card_pool, CARD_TEMPLATES_FILE
+    """Parse card templates and group by rarity. Returns {rarity: [templateId, ...]},
+    with empty lists when there is no card data."""
+    global _card_pool, _faction_map, _tier_map, CARD_TEMPLATES_FILE
     if _card_pool is not None:
         return _card_pool
 
-    _card_pool = {1: [], 2: [], 4: [], 8: []}
+    empty = {1: [], 2: [], 4: [], 8: []}
+    pool, factions, tiers = {rarity: [] for rarity in empty}, {}, {}
 
     if CARD_TEMPLATES_FILE is None:
         CARD_TEMPLATES_FILE = find_card_templates_file()
@@ -629,26 +633,27 @@ def load_card_pool():
                 kind = int(kind_el.text)
                 if kind != 1:
                     continue
-                if rarity in _card_pool:
-                    _card_pool[rarity].append(tid)
+                if rarity in pool:
+                    pool[rarity].append(tid)
                 faction_el = tmpl.find("FactionId")
                 if faction_el is not None:
-                    _faction_map[tid] = int(faction_el.text)
-            total = sum(len(v) for v in _card_pool.values())
-            print(f"Loaded card pool: {total} cards (Common:{len(_card_pool[1])}, Rare:{len(_card_pool[2])}, Epic:{len(_card_pool[4])}, Legendary:{len(_card_pool[8])})")
+                    factions[tid] = int(faction_el.text)
+                tiers[tid] = int(tmpl.findtext("Tier", "0"))
+            total = sum(len(v) for v in pool.values())
+            print(f"Loaded card pool: {total} cards (Common:{len(pool[1])}, Rare:{len(pool[2])}, Epic:{len(pool[4])}, Legendary:{len(pool[8])})")
         except Exception as e:
             print(f"Warning: Could not parse card templates from {CARD_TEMPLATES_FILE}: {e}")
-            _card_pool = None
-            return get_fallback_card_pool()
+            return empty
     else:
-        print("Warning: Card templates file not found. Using fallback card pool.")
-        return get_fallback_card_pool()
+        print("Warning: Card templates file not found: no kegs, starter decks or Arena.")
+        return empty
 
-    if not _card_pool[1] and not _card_pool[2]:
-        print("Warning: No common/rare cards found. Using fallback.")
-        _card_pool = None
-        return get_fallback_card_pool()
+    if not pool[1] and not pool[2]:
+        print("Warning: No common/rare cards found.")
+        return empty
 
+    # All at once, so that a request in the meantime doesn't see half of the cards.
+    _faction_map, _tier_map, _card_pool = factions, tiers, pool
     return _card_pool
 
 def generate_keg_cards():
@@ -758,7 +763,7 @@ MM_RANK_RANGE = [(0, 0), (5, 3), (10, 7), (15, 99)]
 
 def find_opponent(ticket):
     """The best waiting opponent for a ticket, or None: same queue, same game version,
-    closest rank, then closest points, then longest waiting. Who has searched longer
+    closest rank, then closest points (Arena: wins), then longest waiting. Who has searched longer
     accepts a bigger difference, and one of the two accepting it is enough."""
     now = time.time()
 
@@ -797,7 +802,8 @@ def pair_if_possible(ticket):
     for t, other in ((host, client), (client, host)):
         t["phase"] = 1
         t["lobby_id"] = lobby_id
-        _paired_modes[t["account_id"]] = (t["type"], time.time(), other["points"] if t["type"] == "ranked" else None)
+        _pairings[t["account_id"]] = {"type": t["type"], "time": time.time(), "opponent": other["account_id"],
+                                      "points": other["points"] if t["type"] == "ranked" else None}
     if ticket["type"] == "ranked":
         print(f"[MATCHMAKING] ranks {host['rank']} and {client['rank']}, "
               f"after {time.time() - host['created']:.0f} s and {time.time() - client['created']:.0f} s")
@@ -996,14 +1002,37 @@ def _pick_reward_card(card):
 
 
 NO_GOODS = {"currencies": [], "items": [], "cards": []}
-RANKED_ITEMS = seasons.ranked_items()
+WON_ITEMS = seasons.ranked_items() | {arena.BORDER, arena.TITLE, arena.AVATAR}
+
+# What an inventory counts, by the original item definition ids. Clients need to know them.
+TICKET = 4      # for the Arena, called Mirror Shard in the game
+ITEM_DEFINITIONS = {
+    1: {"id": 1,
+        "item_template": {"id": 1, "name": "Card Keg", "category": "CardPack", "consumable": True},
+        "parameters": {"chooseable_count": 1, "non_chooseable_count": 4,
+                       "chooseable_restrictions": {"rarity": 2, "premium": False}}},
+    TICKET: {"id": TICKET,
+             "item_template": {"id": TICKET, "name": "Arena Ticket", "category": "ArenaTicket", "consumable": True},
+             "parameters": {}},
+}
 
 _granted_item_ids = itertools.count(int(time.time() * 1000))
 
 def owns_vanity(data, item_id):
-    """Accounts with a "ranked_items" list have to win those items. Older and
-    full-collection accounts have no such list and own everything."""
-    return item_id not in RANKED_ITEMS or item_id in data.get("ranked_items", [item_id])
+    """Accounts with a "ranked_items" list have to win those items, in ranked play and
+    the Arena. Older and full-collection accounts have no such list and own everything."""
+    return item_id not in WON_ITEMS or item_id in data.get("ranked_items", [item_id])
+
+
+def use_item(data, item_def_id):
+    """Take one keg or ticket out of the inventory. Returns False if there is none."""
+    inventory, key = data.setdefault("inventory", {}), str(item_def_id)
+    if not inventory.get(key):
+        return False
+    inventory[key] -= 1
+    if not inventory[key]:
+        del inventory[key]
+    return True
 
 
 def grant_goods(data, rewards):
@@ -1016,6 +1045,8 @@ def grant_goods(data, rewards):
     for reward in rewards:
         for curr in (reward.get("currencies") or []):
             amount = curr.get("amount") or curr.get("min_amount") or 0
+            if curr.get("step"):    # Arena rewards are a range
+                amount = random.randrange(curr["min_amount"], curr["max_amount"] + 1, curr["step"])
             owned  = get_currency(data, curr["id"])
             if owned and amount:
                 owned["amount"] += amount
@@ -1025,11 +1056,11 @@ def grant_goods(data, rewards):
             item_def_id = int(it["id"])
             # Card kegs are counted in the inventory. Everything else is a
             # border/title/avatar, and every account already owns all of those,
-            # except the ones to be won in ranked play (see owns_vanity).
+            # except the ones to be won (see owns_vanity).
             if item_def_id == 1:
                 inv = data.setdefault("inventory", {})
                 inv["1"] = inv.get("1", 0) + 1
-            elif item_def_id in RANKED_ITEMS and item_def_id not in data.get("ranked_items", [item_def_id]):
+            elif item_def_id in WON_ITEMS and item_def_id not in data.get("ranked_items", [item_def_id]):
                 data["ranked_items"].append(item_def_id)
             items.append({"id": next(_granted_item_ids), "item_def_id": item_def_id})
 
@@ -1059,10 +1090,11 @@ def grant_goods(data, rewards):
             "items": items, "cards": cards}
 
 
-def award_match_progress(data, won, rounds_won):
+def award_match_progress(data, won, rounds_won, daily=True):
     """Give one finished match its XP and crowns, and pay the levels and daily
     rewards reached with them. Changes `data`; returns the before/after values
-    and the goods in the form the broker needs."""
+    and the goods in the form the broker needs. daily=False: no crowns and no
+    win of the day."""
     maybe_reset_daily(data)
 
     xp_before = data.get("experience", 0)
@@ -1074,10 +1106,10 @@ def award_match_progress(data, won, rounds_won):
 
     # Crown pieces = rounds won, up to the end of the current daily tier.
     crowns_before = data.get("crown_pieces_today", 0)
-    crowns_after  = max(crowns_before, min(crowns_before + rounds_won, get_crown_cap(crowns_before)))
+    crowns_after  = max(crowns_before, min(crowns_before + rounds_won * daily, get_crown_cap(crowns_before)))
     data["crown_pieces_today"] = crowns_after
     # "win of the day" only counts actual match wins.
-    data["wins_today"] = data.get("wins_today", 0) + (1 if won else 0)
+    data["wins_today"] = data.get("wins_today", 0) + (1 if won and daily else 0)
 
     level_rewards = []
     for level in range(level_before + 1, level_after + 1):
@@ -1139,14 +1171,17 @@ def grant_daily_quest(data):
 
 
 def user_quest(uid, entry, state="active"):
-    """A player's quest as the client expects it."""
-    objective = quests.objective(entry["quest"])
+    """A player's daily quest, or their Arena run, as the client expects it."""
+    if entry["quest"] == arena.QUEST:
+        kind, objectives = "arena", arena.objectives(entry)
+    else:
+        kind, objectives = "daily_quest", [(quests.objective(entry["quest"]), entry["value"])]
     return {"id": entry["id"], "user_id": int(uid), "state": state,
             "date_created": entry["date"], "date_modified": entry["date"],
-            "quest_definition": {"id": entry["quest"], "type": "daily_quest"},
-            "user_quest_objectives": [{"current_value": entry["value"],
-                                       "current_percentage": entry["value"] * 100 // objective["value"],
-                                       "quest_objective_definition": objective}],
+            "quest_definition": {"id": entry["quest"], "type": kind},
+            "user_quest_objectives": [{"current_value": value,
+                                       "current_percentage": value * 100 // objective["value"],
+                                       "quest_objective_definition": objective} for objective, value in objectives],
             "global_quest_objectives": []}
 
 
@@ -1169,15 +1204,15 @@ def profile_wins(data):
     return {faction: data.get("wins", {}).get(faction, 0) for faction in quests.FACTIONS}
 
 
-def progress_quests(uid, data, mode, won, cards_played):
+def progress_quests(uid, data, mode, won, cards_played, run_completed=False):
     """Count a finished match towards the player's quests and pay the completed ones.
     Returns the changed quests for the broker."""
-    if mode not in ("quick", "ranked"):
+    if mode not in ("quick", "ranked", "arena"):
         return []
     faction = deck_faction(data)
     book, changed = quest_book(data), []
     for entry in list(book["active"]):
-        steps = quests.progress(entry["quest"], mode, won, faction, cards_played)
+        steps = quests.progress(entry["quest"], mode, won, faction, cards_played, run_completed)
         if not steps:
             continue
         needed = quests.DAILY[entry["quest"]][1]
@@ -1206,6 +1241,87 @@ def grant_quests_to_online_players():
         if entry:
             trigger_broker({"type": "quests", "target_user_id": str(uid),
                             "quests": [{"quest": user_quest(uid, entry)}]}, data)
+
+
+# ── Arena (rules in arena.py) ──────────────────────────────────────────
+
+
+def arena_pool():
+    """The cards the Arena offers, {tier: [template ids]}."""
+    load_card_pool()
+    pool = {}
+    for card, tier in _tier_map.items():
+        if card not in arena.SPIES:
+            pool.setdefault(tier, []).append(card)
+    return pool
+
+
+def arena_run(data):
+    """The player's run if one is going on. A finished one stays in the data until the next."""
+    run = data.get("arena")
+    return run if run and run["state"] == "active" else None
+
+
+def start_arena(data):
+    """Use a ticket for a new run. Returns the run, or None without a ticket."""
+    if not use_item(data, TICKET):
+        return None
+    data["arena"] = {"id": next(_granted_item_ids), "quest": arena.QUEST, "state": "active",
+                     "date": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                     "deck": [], "offer": arena.offer(arena_pool(), 0),     # full card ids
+                     "wins": 0, "losses": 0, "beaten": [], "gaunter": False}
+    return data["arena"]
+
+
+def arena_deck(run):
+    """The run's deck as the client expects it."""
+    return {"id": run["id"], "user_quest_id": run["id"], "type": "arena",
+            "state": "deck_building" if run["offer"] else "ready",
+            "card_definitions": [{"id": card} for card in run["deck"]]}
+
+
+def arena_choice(run):
+    """What the player has to choose from next. No action means the deck is complete."""
+    if not run["offer"]:
+        return {"actions": []}
+    return {"actions": [{"type": "select_card_definition", "current_step_id": len(run["deck"]) + 1,
+                         "total_steps_count": arena.CARDS + 1,
+                         "current_step": {"choice": [{"id": card} for card in run["offer"]], "limit": 1}}]}
+
+
+def arena_battle_deck(cards):
+    """Full card ids, the leader last, as the game's BattleDeck."""
+    *cards, leader = [{"TemplateId": card // 100, "IsPremium": card % 100 == 1} for card in cards]
+    return {"FactionId": _faction_map[leader["TemplateId"]], "Leader": leader, "Cards": cards, "Name": "Arena"}
+
+
+def progress_arena(uid, data, won, rounds_won, cards_played, opponent):
+    """Count a finished match towards the player's run. Returns the change for the broker."""
+    run = arena_run(data)
+    if run is None:
+        return []
+    if won:
+        run["wins"] += 1
+        run["beaten"].insert(0, opponent)
+    elif rounds_won < 2:        # two rounds won without winning the match is a draw
+        run["losses"] += 1
+    run["gaunter"] = run["gaunter"] or arena.GAUNTER in cards_played
+    if run["wins"] < arena.WINS and run["losses"] < arena.LOSSES:
+        return [{"quest": user_quest(uid, run)}]
+    return [end_arena(uid, data, "complete")]
+
+
+def end_arena(uid, data, state):
+    """Pay the player's run and close it: "complete", or "abandoned" by giving up."""
+    run = data["arena"]
+    run["state"] = state
+    rewards = roll_reward(find_reward("quest_complete_optional_objective",
+                                      quest_objective_definition_id=arena.QUEST + 1, value=run["wins"]))
+    # The card for 9 wins was premium in the beta. The reward data is from after it.
+    rewards = [{**r, "cards": [{**card, "premium": True} for card in r.get("cards") or []]} for r in rewards]
+    if state == "complete":
+        rewards.append({"item_definitions": [{"id": i} for i in arena.items(run) if not owns_vanity(data, i)]})
+    return {"quest": user_quest(uid, run, state), "goods": grant_goods(data, rewards)}
 
 
 # ── Ranked play (rules in seasons.py) ──────────────────────────────────
@@ -1373,24 +1489,26 @@ def ranked_row(uid):
     return rows[0] if rows and rows[0]["season"] == current_season() else None
 
 
-def finish_match(uid, game_id, mode, source, won, rounds_won, opponent_points=None, cards_played=0):
+def finish_match(uid, game_id, mode, source, won, rounds_won, opponent_points=None, cards_played=(), opponent=None):
     """Record a finished match, pay it, and tell the player's client. Each match
     pays a player once, also if it is reported twice. Returns False if it was
-    already paid."""
+    already paid. cards_played: the template ids; opponent: {"user_id", "username"}."""
     with _request_lock(uid):
         if USE_SQLITE and uid and game_id and not _db.record_match(
                 game_id, uid, mode, source, won, rounds_won):
             print(f"[GAME FINISH] game_id={game_id} user={uid} already paid, ignoring")
             return False
         data = load_data(uid)
-        progress = award_match_progress(data, won, rounds_won)
+        progress = award_match_progress(data, won, rounds_won, daily=mode != "arena")
         if won and mode in ("quick", "ranked"):     # for the profile page
             faction = deck_faction(data)
             data.setdefault("wins", {})[faction] = data.get("wins", {}).get(faction, 0) + 1
         if USE_SQLITE and uid and mode == "ranked":
             counts = source != "client" or server_setting("ranked_ai")
             progress.update(award_rank_progress(uid, data, won, rounds_won, opponent_points, counts))
-        progress["quests"] = progress_quests(uid, data, mode, won, cards_played)
+        run = progress_arena(uid, data, won, rounds_won, cards_played, opponent) if mode == "arena" else []
+        progress["quests"] = run + progress_quests(uid, data, mode, won, len(cards_played),
+                                                   any(r["quest"]["state"] == "complete" for r in run))
         save_data(data, uid)
     print(f"[GAME FINISH] game_id={game_id} user={uid} mode={mode} won={won} {progress}")
     trigger_broker({"game_id": game_id,
@@ -1440,7 +1558,7 @@ class GwentHandler(BaseHTTPRequestHandler):
         return json.loads('{"items":[],"total_count":0,"limit":"9223372036854775807","page_token":1,"next_page_token":null}')
 
     def get_shop_products(self):
-        return {
+        products = {
             "items": [
                 {
                     "id": "49085943257433578",
@@ -1473,13 +1591,33 @@ class GwentHandler(BaseHTTPRequestHandler):
                                                 "category_name": "Powder"},
                     "items": [{"item_id": 3, "count": 500, "type": "inventory_currency"}],
                     "category": {"id": "Gems"}
+                },
+                {
+                    "id": "1000000",
+                    "platform_specific_id": None,
+                    "platform": "GOG",
+                    "consumable": True,
+                    "country": None,
+                    "prices": [{"currency": "VIRTUAL", "price": 150, "display_price": "150",
+                                "available_from": "2010-01-01T01:00:00+0000",
+                                "available_to": "2077-01-01T01:00:00+0000", "type": "normal"}],
+                    "image_url": "",
+                    "translated_product_info": {"language": "en-US", "name": "Mirror Shard",
+                                                "description": "A ticket for one Arena run.",
+                                                "category_name": "Arena"},
+                    "items": [{"item_id": TICKET, "count": 1, "type": "inventory_item"}],
+                    "category": {"id": "ArenaTickets"}
                 }
             ],
-            "total_count": 2,
             "limit": "9223372036854775807",
             "page_token": 1,
             "next_page_token": None
         }
+        # The game shows the Arena when tickets are for sale. A draft needs the card data.
+        if not arena_pool():
+            products["items"].pop()
+        products["total_count"] = len(products["items"])
+        return products
 
     def handle_transaction(self, body, uid=None):
         try:
@@ -1881,14 +2019,28 @@ class GwentHandler(BaseHTTPRequestHandler):
             _quests_checked[int(uid)] = today()
             if grant_daily_quest(data):
                 save_data(data, uid)
-            self.send_json(self.collection_response([user_quest(uid, q) for q in quest_book(data)["active"]]))
+            active = quest_book(data)["active"] + ([data["arena"]] if arena_run(data) else [])
+            self.send_json(self.collection_response([user_quest(uid, q) for q in active]))
 
         elif re.match(r"^/users/\d+/quests/\d+$", path):
-            entry = next((q for q in quest_book(data)["active"] if q["id"] == int(path.split("/")[-1])), None)
+            number, run = int(path.split("/")[-1]), data.get("arena")
+            entry = next((q for q in quest_book(data)["active"] if q["id"] == number), None)
             if entry:
                 self.send_json(user_quest(uid, entry))
+            elif run and run["id"] == number:       # also just finished, after a match
+                self.send_json(user_quest(uid, run, run["state"]))
             else:
                 self.send_json({"error": "no such quest"}, status=404)
+
+        # ---- Arena: the deck of the current run ----
+        elif re.match(r"^/users/\d+/quest_decks$", path):      # ?user_quest_id=
+            self.send_json(self.collection_response([arena_deck(data["arena"])] if arena_run(data) else []))
+
+        elif arena_run(data) and re.match(r"^/users/\d+/quest_decks/\d+/building$", path):
+            self.send_json(arena_choice(data["arena"]))
+
+        elif path == "/arena/opponent":     # a deck for the AI (mod)
+            self.send_json(arena_battle_deck(arena.random_deck(arena_pool())))
 
         # ---- User products / payment methods ----
         elif re.match(r"^/users/\d+/products$", path):
@@ -1905,20 +2057,7 @@ class GwentHandler(BaseHTTPRequestHandler):
                 for i in range(count):
                     items.append({
                         "id": int(item_id) * 1000 + i + 1,
-                        "item_definition": {
-                            "id": int(item_id),
-                            "item_template": {
-                                "id": int(item_id),
-                                "name": "Card Keg",
-                                "category": "CardPack",
-                                "consumable": True
-                            },
-                            "parameters": {
-                                "chooseable_count": 1,
-                                "non_chooseable_count": 4,
-                                "chooseable_restrictions": {"rarity": 2, "premium": False}
-                            }
-                        },
+                        "item_definition": ITEM_DEFINITIONS[int(item_id)],
                         "state": "New",
                         "user_id": int(uid or "50069134988124048")
                     })
@@ -2071,6 +2210,14 @@ class GwentHandler(BaseHTTPRequestHandler):
                 items.append({"user": {"id": str(fid), "username": username}})
             self.send_json({"items": items, "total_count": len(items)})
             return
+
+        # The opponents beaten in the current Arena run. The client asks for more pages
+        # until it has as many as it has wins, or gets an empty one.
+        elif re.match(r"^/users/\d+/opponents", path) and "game_type=arena" in self.path:
+            from urllib.parse import urlparse, parse_qs
+            first_page = parse_qs(urlparse(self.path).query).get("page", ["1"]) == ["1"]
+            beaten = data["arena"]["beaten"] if data.get("arena") and first_page else []
+            self.send_json({"items": [{**o, "platform": "GOG", "player_result": "win"} for o in beaten]})
 
         # Recent opponents (games-log)
         elif re.match(r"^/users/\d+/opponents", path):
@@ -2292,6 +2439,7 @@ class GwentHandler(BaseHTTPRequestHandler):
                             json.dump(users, f, indent=2)
                 # Create their data file with defaults
                 data = load_data(str(new_id))
+                data["inventory"] = {str(TICKET): 1}    # one Arena run for free, as in the original
                 # Full collection option: grant all cards + max currencies
                 full_collection = body.get("full_collection", False)
                 if not full_collection:
@@ -2563,6 +2711,31 @@ class GwentHandler(BaseHTTPRequestHandler):
         elif re.match(r"^/users/\d+/transactions/\d+/delivery$", path):
             self.send_json({})
 
+        # Use an Arena ticket
+        elif re.match(r"^/users/\d+/items/\d+/consumption$", path) and "quest_definition_id" in body:
+            run = arena_run(data) or start_arena(data)
+            if run is None:
+                self.send_json({"error": "no ticket"}, status=404)
+                return
+            save_data(data, uid)
+            self.send_json({"user_quest_id": run["id"]})
+            trigger_broker({"type": "quests", "target_user_id": str(uid),
+                            "quests": [{"quest": user_quest(uid, run)}]}, data)
+
+        # Arena: the deck exists as soon as the ticket is used, so there is nothing to create
+        elif arena_run(data) and re.match(r"^/users/\d+/quest_decks$", path):
+            self.send_json(arena_deck(data["arena"]))
+
+        elif arena_run(data) and re.match(r"^/users/\d+/quest_decks/\d+/building/actions/select_card_definition$", path):
+            run, card = data["arena"], body["step_params"]["card_definition_ids"][0]
+            if body["step_id"] != len(run["deck"]) + 1 or card not in run["offer"]:
+                self.send_json({"error": "this card is not on offer"}, status=400)
+                return
+            run["deck"].append(card)
+            run["offer"] = arena.offer(arena_pool(), len(run["deck"]))
+            save_data(data, uid)
+            self.send_json(arena_choice(run))
+
         # Consume item (open keg)
         elif re.match(r"^/users/\d+/items/\d+/consumption$", path):
             pack_id = int(time.time() * 1000)
@@ -2573,11 +2746,7 @@ class GwentHandler(BaseHTTPRequestHandler):
                 "non_choosable": non_choosable,
                 "choosable": choosable
             }
-            inventory = data.get("inventory", {})
-            if "1" in inventory:
-                inventory["1"] = max(0, inventory["1"] - 1)
-                if inventory["1"] == 0:
-                    del inventory["1"]
+            use_item(data, 1)
             save_data(data, uid)
             self.send_json({"user_card_pack_id": pack_id})
         
@@ -2587,7 +2756,8 @@ class GwentHandler(BaseHTTPRequestHandler):
         elif re.match(r"^/users/\d+/ai_matches$", path):
             paid = finish_match(uid, int(body["game_id"]), body["mode"], "client",
                                 bool(body["won"]), int(body["rounds_won"]),
-                                cards_played=int(body.get("cards_played", 0)))
+                                cards_played=body.get("cards_played", []),
+                                opponent={"user_id": 0, "username": body.get("opponent", "")})
             self.send_json({"status": "ok" if paid else "duplicate"})
 
         #Save accomplishments/quest rewards and progression
@@ -2680,6 +2850,13 @@ class GwentHandler(BaseHTTPRequestHandler):
             save_data(data, uid)
             self.send_json({"continent": data["continent"]})
 
+        # Quests — give up the Arena run. It is paid for the wins so far.
+        elif arena_run(data) and path == f"/users/{uid}/quests/{data['arena']['id']}/abandonment":
+            ended = end_arena(uid, data, "abandoned")
+            save_data(data, uid)
+            self.send_json({})
+            trigger_broker({"type": "quests", "target_user_id": str(uid), "quests": [ended]}, data)
+
         # Quests — swap one for another, once a day
         elif re.match(r"^/users/\d+/quests/\d+/abandonment$", path):
             book = quest_book(data)
@@ -2718,6 +2895,7 @@ class GwentHandler(BaseHTTPRequestHandler):
             auth = self.headers.get("Authorization", "")
             account_id = _extract_uid_from_jwt(auth)
             row = ranked_row(account_id) if body.get("type") == "ranked" else None
+            run = arena_run(load_data(account_id)) if body.get("type") == "arena" else None
             with _mm_lock:
                 ticket_id = _mm_next_id
                 _mm_next_id += 1
@@ -2731,7 +2909,7 @@ class GwentHandler(BaseHTTPRequestHandler):
                     "user_id": ticket_id,  # unique per-ticket user identifier
                     "account_id": account_id,
                     "rank": row["rank"] if row else 1,
-                    "points": row["points"] if row else 0,
+                    "points": row["points"] if row else run["wins"] if run else 0,
                     "created": time.time(),
                     "last_poll": time.time(),
                 }
@@ -3174,12 +3352,14 @@ class GwentHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
 
-def _match_mode(user_id, game_id):
-    """(queue type a match came from, opponent's ranked points before it). The relay stamps game_id with the unix time
+def _pairing(user_id, game_id):
+    """The entry of _pairings a match came from. The relay stamps game_id with the unix time
     the match started, so an older pairing that never got played is ignored.
     Friend matches have no ticket and come out as "unknown"."""
-    mode, paired_at, points = _paired_modes.get(int(user_id), ("unknown", 0, None))
-    return (mode, points) if -5 <= game_id - paired_at < 120 else ("unknown", None)
+    pairing = _pairings.get(int(user_id))
+    if pairing and -5 <= game_id - pairing["time"] < 120:
+        return pairing
+    return {"type": "unknown", "opponent": 0, "points": None}
 
 
 # ── Internal game-finish handler (plain HTTP on port 8444, called by relay.py) ──
@@ -3202,6 +3382,9 @@ class InternalHandler(BaseHTTPRequestHandler):
             uid = m.group(1)
             try:
                 data = load_data(uid)
+                if _pairings.get(int(uid), {}).get("type") == "arena" and arena_run(data):
+                    self._send_json(200, arena_battle_deck(data["arena"]["deck"]))
+                    return
                 card_map = {c["id"]: c["card_definition"] for c in data.get("cards", []) if c.get("card_definition")}
                 deck = current_deck(data)
                 if not deck:
@@ -3214,7 +3397,7 @@ class InternalHandler(BaseHTTPRequestHandler):
                     cd = card_map.get(uc["id"])
                     if not cd:
                         continue
-                    entry = {"TemplateId": cd["card_template_id"], "Premium": bool(cd.get("premium", False))}
+                    entry = {"TemplateId": cd["card_template_id"], "IsPremium": bool(cd.get("premium", False))}
                     if i == 0:
                         leader = entry
                     else:
@@ -3295,9 +3478,11 @@ class InternalHandler(BaseHTTPRequestHandler):
             won        = bool(body.get("won", rounds_won >= 2))
             game_id    = int(body.get("game_id", 0) or 0)
             uid        = body.get("user_id")  # Optional; relay can pass this
-            mode, opponent_points = _match_mode(uid, game_id) if uid and game_id else ("unknown", None)
-            if not finish_match(uid, game_id, mode, "relay", won, rounds_won, opponent_points,
-                                int(body.get("cards_played", 0))):
+            pairing = _pairing(uid or 0, game_id)
+            opponent = _db.get_user_by_id(pairing["opponent"]) if USE_SQLITE else None
+            if not finish_match(uid, game_id, pairing["type"], "relay", won, rounds_won, pairing["points"],
+                                body.get("cards_played", []),
+                                {"user_id": pairing["opponent"], "username": opponent["username"] if opponent else ""}):
                 self._send_json(200, {"status": "duplicate"})
                 return
 
@@ -3375,12 +3560,6 @@ STATIC_DIR = next((d for d in (os.path.join(DATA_DIR, "static"),
                    if os.path.isdir(d)), "")
 
 # What nginx answers itself, by service host and path.
-KEG_ITEM_DEFINITION = {
-    "id": 1,
-    "item_template": {"id": 1, "name": "Card Keg", "category": "CardPack", "consumable": True},
-    "parameters": {"chooseable_count": 1, "non_chooseable_count": 4,
-                   "chooseable_restrictions": {"rarity": 2, "premium": False}},
-}
 STATIC_FILES = [
     (r"^seawolf-(config|deck|inventory)\.gog\.com/card_definitions/prices$", "card_definitions/prices"),
     (r"^seawolf-config\.gog\.com/(game/[\w.-]+(?:/[\w.-]+)*)$", None),
@@ -3408,7 +3587,7 @@ class DirectHandler(GwentHandler):
 
     def _static(self, host, path):
         if path == "/item_definitions":
-            self.send_json(self.collection_response([KEG_ITEM_DEFINITION]))
+            self.send_json(self.collection_response(list(ITEM_DEFINITIONS.values())))
             return True
         for pattern, name in STATIC_FILES:
             m = re.match(pattern, host + path)

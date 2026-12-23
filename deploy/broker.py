@@ -628,6 +628,7 @@ def _goods_added(ctx, tag, goods, currency_totals):
                         "card_definition": {
                             "id":               card["card_definition_id"],
                             "card_template_id": card["card_definition_id"] // 100,
+                            "card_template":    {"id": card["card_definition_id"] // 100},   # for the Arena
                             "rarity":           card["rarity"],
                             "premium":          card["premium"],
                             "is_deleted":       False,

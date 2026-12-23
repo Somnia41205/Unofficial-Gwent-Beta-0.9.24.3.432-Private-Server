@@ -167,8 +167,12 @@ namespace GwentBetaRestorationMod
         private static MethodInfo m_StartItemReceiveTimer = AccessTools.Method(typeof(BaseShopPurchaseFlow), "StartItemReceiveTimer");
         private static MethodInfo m_OnTransactionFail_ShopEx = AccessTools.Method(typeof(BaseShopPurchaseFlow), "OnTransactionFail", new Type[] { typeof(ShopException) });
 
-        static bool Prefix(VirtualCurrencyPurchaseController __instance, ShopTransaction shopTransaction)
+        static bool Prefix(VirtualCurrencyPurchaseController __instance, ShopTransaction shopTransaction, bool __runOriginal)
         {
+            // MelonLoader applies this patch twice. Finishing a purchase twice left a second timer
+            // running, which made a later purchase fail if it was under way 55 seconds after.
+            if (!__runOriginal) return false;
+
             f_CurrentTransaction.SetValue(__instance, shopTransaction);
 
             var purchaseArgs = (UserPurchaseFlowArguments)f_CurrentPurchaseArguments.GetValue(__instance);
@@ -404,8 +408,18 @@ namespace GwentBetaRestorationMod
         // Reset between matches by setting this back to false before queuing again.
         public static bool Captured = false;
 
-        static void Postfix()
+        static void Postfix(AppMatchmakingGOGState __instance)
         {
+            if (__instance.GameType == EGameType.arena)
+            {
+                // Not the deck from the collection. The server has the drafted one, and
+                // the relay asks there because we send none.
+                DeckCache.P1DeckJson = null;
+                DeckCache.P2DeckJson = null;
+                PlayerInfoCache.P1InfoJson = null;
+                PlayerInfoCache.P2InfoJson = null;
+                return;
+            }
             CaptureAndInjectDeck("matchmaking");
         }
 

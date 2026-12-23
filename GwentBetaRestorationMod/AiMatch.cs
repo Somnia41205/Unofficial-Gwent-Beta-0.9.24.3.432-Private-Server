@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Reflection;
@@ -13,6 +14,7 @@ using GwentUnity;
 using GwentVisuals;
 using HarmonyLib;
 using MelonLoader;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using RedTools;
 using UnityEngine;
@@ -20,8 +22,8 @@ using UnityEngine;
 namespace GwentBetaRestorationMod.Network
 {
     /// <summary>
-    /// An AI opponent when nobody else is searching, in casual and ranked. The match runs
-    /// locally like Practice, but its result goes to the server, which pays it like a match
+    /// An AI opponent when nobody else is searching, in casual, ranked and the Arena. The match
+    /// runs locally like Practice, but its result goes to the server, which pays it like a match
     /// against a person, and the results screen shows the XP and crown pages.
     ///
     /// ai_opponents in login.json: "offer" (default: ask after ai_wait_seconds without an
@@ -38,6 +40,7 @@ namespace GwentBetaRestorationMod.Network
         private static float _searchingSince = -1f;     // < 0: not searching
         private static PopupData _offer;                // the open question, if any
         private static volatile bool _rankedAiCounts = true;    // the server's "ranked_ai" setting
+        private static volatile string _opponentDeck;      // for an AI in the Arena, a BattleDeck as JSON
         private static bool _startWhenCancelled;        // answered Yes, the search is ending
 
         private static BattleInstance _battle;          // the running AI match
@@ -54,6 +57,8 @@ namespace GwentBetaRestorationMod.Network
             Patch(harmony, typeof(AppMatchSetupState), "HandleStartMatch", nameof(StartPressed), null);
             Patch(harmony, typeof(AppGameOutcomeState), "GatherCombatResults", null, nameof(MatchEnded));
             Patch(harmony, typeof(AppGameOutcomeState), "SetupOutcomeScreenForRegularGame", nameof(ShowRewardPages), null);
+            Patch(harmony, typeof(AppArenaMatchmakingState), "OnMatchMakingCanceled", nameof(ArenaSearchCancelled), null);
+            Patch(harmony, typeof(AppGameOutcomeState), "SetupOutcomeScreenForArena", null, nameof(FillArenaPage));
             MelonLogger.Msg("[AiMatch] AI opponents: " + _setting + ", after " + _wait + " s.");
         }
 
@@ -66,7 +71,7 @@ namespace GwentBetaRestorationMod.Network
 
         private static bool HasAi(EGameType type)
         {
-            return type == EGameType.quick || type == EGameType.ranked;
+            return type == EGameType.quick || type == EGameType.ranked || type == EGameType.arena;
         }
 
         private static EGameType GameTypeOf(AppMatchSetupState setup)
@@ -80,7 +85,11 @@ namespace GwentBetaRestorationMod.Network
 
         private static void WhileMatchmaking(BaseMatchmakingState __instance)
         {
-            if (_setting != "offer" || !HasAi(__instance.GameType)) return;
+            bool arena = __instance.GameType == EGameType.arena;
+            // The Arena starts searching without a button we could catch, so there "always"
+            // takes the offer without asking.
+            bool dontAsk = arena && _setting == "always";
+            if (_setting != "offer" && !dontAsk || !HasAi(__instance.GameType)) return;
             if (__instance.CurrentState != BaseMatchmakingState.MatchmakingState.Searching)
             {
                 StopWaiting();      // found someone, or cancelled
@@ -90,14 +99,24 @@ namespace GwentBetaRestorationMod.Network
             {
                 _searchingSince = Time.realtimeSinceStartup;
                 _startWhenCancelled = false;
-                if (__instance.GameType == EGameType.ranked) AskServerSettings();
+                if (__instance.GameType == EGameType.ranked)
+                    Ask("/settings", answer => _rankedAiCounts = JObject.Parse(answer).Value<bool?>("ranked_ai") != false);
+                _opponentDeck = null;
+                if (arena) Ask("/arena/opponent", answer => _opponentDeck = answer);
             }
-            if (_offer != null || Time.realtimeSinceStartup - _searchingSince < _wait) return;
+            float searched = Time.realtimeSinceStartup - _searchingSince;
+            if (dontAsk && (_opponentDeck != null || searched > 5f))
+            {
+                _startWhenCancelled = true;
+                __instance.CancelMatchmaking();
+            }
+            if (dontAsk || _offer != null || searched < _wait) return;
 
             PopupData offer = GwentUIManager.Instance.PopupManager.ShowYesNoPopup(
                 "Nobody found yet",
-                "Play against an AI opponent instead? " + (__instance.GameType != EGameType.ranked
-                    ? "You earn the same rewards."
+                "Play against an AI opponent instead? " + (arena
+                    ? "It counts for your run like any other match."
+                    : __instance.GameType != EGameType.ranked ? "You earn the same rewards."
                     : _rankedAiCounts ? "It counts for your rank like any other match."
                                       : "You earn the usual rewards, but it doesn't change your rank."),
                 false, false, false);
@@ -112,19 +131,18 @@ namespace GwentBetaRestorationMod.Network
             }), false, 1000);
         }
 
-        private static void AskServerSettings()
+        private static void Ask(string path, Action<string> onAnswer)
         {
-            string url = DirectConnect.WebAddress + "/settings";
+            string url = DirectConnect.WebAddress + path;
             ThreadPool.QueueUserWorkItem(delegate (object state)
             {
                 try
                 {
-                    using (WebClient web = new WebClient())
-                        _rankedAiCounts = JObject.Parse(web.DownloadString(url)).Value<bool?>("ranked_ai") != false;
+                    using (WebClient web = new WebClient()) onAnswer(web.DownloadString(url));
                 }
                 catch (Exception e)
                 {
-                    MelonLogger.Warning("[AiMatch] could not read the server's settings: " + e.Message);
+                    MelonLogger.Warning("[AiMatch] could not get " + path + " from the server: " + e.Message);
                 }
             });
         }
@@ -158,24 +176,58 @@ namespace GwentBetaRestorationMod.Network
             return false;
         }
 
+        private static bool ArenaSearchCancelled(AppArenaMatchmakingState __instance)
+        {
+            if (!_startWhenCancelled) return true;
+            _startWhenCancelled = false;
+            CreateBattle(EGameType.arena, __instance.CurrentArenaData.DeckData.ToBattleDeck());
+            // Go on as if the search had found somebody.
+            object search = AccessTools.Field(typeof(AppArenaMatchmakingState), "m_MatchmakingState").GetValue(__instance);
+            AccessTools.Property(typeof(BaseMatchmakingState), "CurrentState")
+                .SetValue(search, BaseMatchmakingState.MatchmakingState.Found, null);
+            AccessTools.Method(typeof(BaseMatchmakingState), "FoundMatchEnded").Invoke(search, null);
+            return false;
+        }
+
         // ---- the match ---------------------------------------------------------------
 
         private static void Start(AppMatchSetupState setup)
+        {
+            CreateBattle(GameTypeOf(setup), null);
+            setup.OnDeckPicked.Invoke();
+        }
+
+        /// <summary>arenaDeck: the player's; null for the deck selected in the collection.</summary>
+        private static void CreateBattle(EGameType mode, BattleDeck arenaDeck)
         {
             BattleDefinition source = PickOpponent != null ? PickOpponent() : null;
             if (source == null) source = ASingleton<BattleDefinitionHolder>.Instance.GetRandomPracticeBattle();
             // A copy: the setters below write into the definition itself, and Practice shares it.
             BattleDefinition battle = UnityEngine.Object.Instantiate(source);
             battle.Settings.StartingPlayer = EStartingPlayer.CoinToss;      // in Practice the AI always starts
-            BattleDefinitionFactory.Create(battle).SetPlayerInfoGOG(EPlayerId.P1)
-                .SetVanityCurrent(EPlayerId.P1).SetDeckCurrent(EPlayerId.P1);
+            BattleDefinitionFactory players = BattleDefinitionFactory.Create(battle)
+                .SetPlayerInfoGOG(EPlayerId.P1).SetVanityCurrent(EPlayerId.P1);
+            if (arenaDeck == null)
+            {
+                players.SetDeckCurrent(EPlayerId.P1);
+            }
+            else
+            {
+                battle.InitializeBattleProperties(BattleDefinition.EBattleType.Arena);
+                players.SetDeck(EPlayerId.P1, arenaDeck);
+                if (_opponentDeck != null)
+                {
+                    battle.TopPlayer = UnityEngine.Object.Instantiate(source.TopPlayer);
+                    battle.TopPlayer.Deck = null;       // it would replace the one set here
+                    players.SetDeck(EPlayerId.P2, JsonConvert.DeserializeObject<BattleDeck>(_opponentDeck));
+                }
+            }
 
             _battle = BattleSetupFactory.Create(EGameplaySetupMode.SinglePlayer, battle);
-            _mode = GameTypeOf(setup).ToString();
+            _mode = mode.ToString();
             _gameId = (ulong)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
             ASingleton<GwentApp>.Instance.SetBattle(_battle);
             MelonLogger.Msg("[AiMatch] starting " + _mode + " match " + _gameId + " against " + source.name + ".");
-            setup.OnDeckPicked.Invoke();
         }
 
         private static bool IsOurs(AppGameOutcomeState outcome)
@@ -189,26 +241,28 @@ namespace GwentBetaRestorationMod.Network
             __instance.GameLogId = _gameId;
             Player me = __instance.GameController.PlayerManager.LocalPlayer;
             Report(__instance.CombatResult.HumanPlayerResult == CombatResultType.Victory, me.Crowns,
-                CardsPlayed(__instance.GameController, me.Id));
+                CardsPlayed(__instance.GameController, me.Id), __instance.GameInstance.Settings.P2.Info.Name);
         }
 
-        /// <summary>For the daily quests "Play 40 cards". Also used for matches between people.</summary>
-        internal static int CardsPlayed(GameController game, EPlayerId player)
+        /// <summary>The template ids of the cards a player has played, as JSON. The server needs them
+        /// for quests. Also used for matches between people.</summary>
+        internal static string CardsPlayed(GameController game, EPlayerId player)
         {
-            int count = 0;
+            List<int> cards = new List<int>();
             foreach (AHistoryEntry entry in game.BattleHistory.Entries)
             {
                 CardPlayedHistoryEntry played = entry as CardPlayedHistoryEntry;
-                if (played != null && played.PlayerID == player) count++;
+                if (played != null && played.PlayerID == player) cards.Add(played.OriginalCard.Definition.TemplateId);
             }
-            return count;
+            return JsonConvert.SerializeObject(cards);
         }
 
-        private static void Report(bool won, int roundsWon, int cardsPlayed)
+        private static void Report(bool won, int roundsWon, string cardsPlayed, string opponent)
         {
             string url = DirectConnect.WebAddress + "/users/" + DirectConnect.UserId + "/ai_matches";
             byte[] body = Encoding.UTF8.GetBytes("{\"game_id\":" + _gameId + ",\"mode\":\"" + _mode + "\",\"won\":" +
-                (won ? "true" : "false") + ",\"rounds_won\":" + roundsWon + ",\"cards_played\":" + cardsPlayed + "}");
+                (won ? "true" : "false") + ",\"rounds_won\":" + roundsWon + ",\"cards_played\":" + cardsPlayed +
+                ",\"opponent\":" + JsonConvert.ToString(opponent) + "}");
             ulong id = _gameId;
             Thread thread = new Thread(delegate ()
             {
@@ -253,6 +307,13 @@ namespace GwentBetaRestorationMod.Network
                 __instance.RankState.SetMatchRewardData(rewards, false);
             }
             return false;
+        }
+
+        // The Arena's results screen has only the level page, also after network matches.
+        private static void FillArenaPage(AppGameOutcomeState __instance)
+        {
+            if (IsOurs(__instance))
+                __instance.LevelState.SetMatchRewardData(RewardManager().GetRewardDataForGameID(_gameId, true));
         }
 
         private static MatchRewardManager RewardManager()

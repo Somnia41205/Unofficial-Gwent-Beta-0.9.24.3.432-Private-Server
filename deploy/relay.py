@@ -40,6 +40,7 @@ BroadcastEvent payload: short  EventType            (2 bytes)
                         short  Status               (2 bytes)
 """
 import asyncio
+import http.client
 import json
 import logging
 import os
@@ -67,6 +68,7 @@ except ImportError:
 
 HOST = "0.0.0.0"
 PORT = 7777
+SERVER_PORT = 8444   # server.py, on this machine only
 
 FRAME_PING  = 0x15
 FRAME_PONG  = 0x16
@@ -252,43 +254,19 @@ def get_battle_deck_json():
     return _CACHED_BATTLE_DECK_JSON
 
 def fetch_battle_deck_from_server(service_id):
-    """Fetch a user's active BattleDeck JSON from server.py's internal API.
-    service_id: the GOG user ID (from PlayerAuthenticates).
-    Returns the BattleDeck JSON string, or None on failure."""
+    """Fetch a player's BattleDeck JSON from server.py's internal API: the drafted one for an
+    Arena match, otherwise the active one. Returns None on failure."""
     try:
-        s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-        s.settimeout(3)
-        s.connect(("127.0.0.1", 8444))
-        req = f"GET /internal/user_battle_deck/{service_id} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
-        s.sendall(req.encode())
-        resp = b""
-        while True:
-            chunk = s.recv(4096)
-            if not chunk:
-                break
-            resp += chunk
-            if b"\r\n\r\n" in resp:
-                header_part, body_part = resp.split(b"\r\n\r\n", 1)
-                for line in header_part.decode().split("\r\n"):
-                    if line.lower().startswith("content-length:"):
-                        cl = int(line.split(":", 1)[1].strip())
-                        while len(body_part) < cl:
-                            body_part += s.recv(4096)
-                        break
-                break
-        s.close()
-        if b"\r\n\r\n" not in resp:
+        server = http.client.HTTPConnection("127.0.0.1", SERVER_PORT, timeout=3)
+        server.request("GET", f"/internal/user_battle_deck/{service_id}")
+        answer = server.getresponse()
+        deck_json = answer.read().decode("utf-8")
+        server.close()
+        if answer.status != 200:
+            log.warning("fetch_battle_deck_from_server(%s): HTTP %s %s", service_id, answer.status, deck_json)
             return None
-        _, body = resp.split(b"\r\n\r\n", 1)
-        status_line = resp.split(b"\r\n", 1)[0].decode()
-        if "200" not in status_line:
-            log.warning("fetch_battle_deck_from_server(%s): HTTP %s", service_id, status_line)
-            return None
-        deck_json = body.decode("utf-8").strip()
-        if deck_json:
-            log.info("fetch_battle_deck_from_server(%s): got %d bytes", service_id, len(deck_json))
-            return deck_json
-        return None
+        log.info("fetch_battle_deck_from_server(%s): got %d bytes", service_id, len(deck_json))
+        return deck_json
     except Exception as e:
         log.warning("fetch_battle_deck_from_server(%s) failed: %s", service_id, e)
         return None
@@ -736,7 +714,7 @@ TARGET_ALL_PLAYERS2  = 0x03  # observed in the wild as broadcast
 
 
 def trigger_broker_profile_progress(rounds_won: int = 1, game_id: int = 0,
-                                    user_id: str = None, won: bool = None, cards_played: int = 0):
+                                    user_id: str = None, won: bool = None, cards_played=()):
     """Notify server.py of a regular match win so it can update XP/crowns in data.json
     and then trigger broker.py to push a profile_progress notification.
     Calls the /internal/game_finish endpoint on server.py (HTTP, no TLS, port 8444).
@@ -758,7 +736,7 @@ def trigger_broker_profile_progress(rounds_won: int = 1, game_id: int = 0,
         )
         s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
         s.settimeout(2)
-        s.connect(("127.0.0.1", 8444))
+        s.connect(("127.0.0.1", SERVER_PORT))
         s.sendall(header.encode() + payload.encode())
         s.recv(256)
         s.close()
@@ -781,7 +759,7 @@ async def _fire_game_finish_from_crowns(init_tracker, game_id, game_id_str,
 
     p1c / p2c : final crowns (= rounds won, 0/1/2) for slot P1 / P2.
     p1_won / p2_won : whether that slot won the match; neither in a draw.
-    p1_cards / p2_cards : how many cards that slot played, for the daily quests.
+    p1_cards / p2_cards : template ids of the cards that slot played, for quests.
     Slot P1 maps to service_id_1, slot P2 maps to service_id_2.
     """
     await asyncio.sleep(0.5)  # let the last game action reach both clients first
@@ -1025,7 +1003,7 @@ async def pipe(src, dst, label, dst_ctr: dict, src_ctr: dict, init_tracker: dict
                                 asyncio.ensure_future(_fire_game_finish_from_crowns(
                                     init_tracker, game_id, game_id_str,
                                     p1c, p1_won, p2c, p2_won,
-                                    int(crowns.get('c1', 0)), int(crowns.get('c2', 0))))
+                                    crowns.get('c1', []), crowns.get('c2', [])))
                             else:
                                 log.info("%s CrownsReport ignored (game_finish already triggered)", label)
                     except (ValueError, IndexError, UnicodeDecodeError, KeyError) as e:
