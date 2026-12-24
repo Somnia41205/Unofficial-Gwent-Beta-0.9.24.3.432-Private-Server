@@ -2,29 +2,26 @@
 
 A project to restore offline and online functionality to Gwent's Beta version, currently focused on v0.9.24.3.432.
 
-A mod connects the game to a private server that stands in for the now-defunct one. The launcher sets
-everything up, keeps itself up to date if you like and can also run a server on your own PC.
+A mod connects the game to a private server that replaces the now-defunct one. The launcher installs the mod and can also host a server.
 
 ## To play
 - You need your own version of exactly Gwent 0.9.24.3.432 to be able to play. Make sure it is unmodified.
-- Download `GwentBetaLauncher.exe` from the [latest release](../../releases/latest) and run it. It is the same
-  file for everything: Windows, Linux and Steam Deck (with Proton), playing and hosting.
+- Download and run `GwentBetaLauncher.exe` from the [latest release](../../releases/latest). Linux and Steam Deck use the same file through Proton.
 
-See the [**Player Guide**](docs/PLAYER_GUIDE.md) for a walkthrough, and [**Features**](docs/FEATURES.md) for what's available.
+See the [**Player Guide**](docs/PLAYER_GUIDE.md) for a walkthrough, [**Features**](docs/FEATURES.md) for what's available and the
+[**Changelog**](CHANGELOG.md) for what's new.
 
 Join the Discord server to find games at https://discord.gg/vQJKnxKXG
 
 ## Host your own server
 
-The page **Host** in the launcher runs a server on your PC, see the [**Host Guide**](docs/HOST_GUIDE.md).
-[**SERVER_SETUP.md**](docs/SERVER_SETUP.md) is a step-by-step guide for a server on a free cloud VPS.
+On your own PC: the **Host** page in the launcher, see the [**Host Guide**](docs/HOST_GUIDE.md).
+On a free cloud VPS: [**SERVER_SETUP.md**](docs/SERVER_SETUP.md).
 
 ## Building the launcher
 
-You need Python 3.12 on Windows and `pip install pyinstaller pillow cryptography certifi websockets`. Write the
-address of your server into `server.txt`, then:
+Needs Python 3.12 on Windows and `pip install pyinstaller pillow cryptography certifi websockets`. Put your server's address into `server.txt`.
 
-- `python release.py --build-only` makes `dist/release/GwentBetaLauncher.exe`.
-- `python release.py` also runs the tests and signs the result, so that installed launchers update to it. The
-  first lines of [release.py](release.py) explain the keys.
-- `python test_launcher.py` and `python deploy/test_server.py` run the tests.
+- `python release.py --build-only` → `dist/release/GwentBetaLauncher.exe`
+- `python release.py` also runs the tests and signs it for auto updates, see the top of [release.py](release.py) for the keys
+- Tests only: `python test_launcher.py` and `python deploy/test_server.py`

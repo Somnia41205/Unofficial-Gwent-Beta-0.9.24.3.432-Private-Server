@@ -1,44 +1,31 @@
 # Hosting on Your Own PC
 
-The launcher can run a server for you and your friends. For one that runs around the clock on a rented machine, see
-[SERVER_SETUP.md](SERVER_SETUP.md).
+For a server that runs 24/7, see [SERVER_SETUP.md](SERVER_SETUP.md).
 
-## Quick start
+1. In the launcher, go to **Host** and click **Start**. The server runs while the launcher is open. Tick **Keep running in the background when I
+   close this window** in the settings to close the window.
+2. Click **Let them in** if it's there, for the Windows Firewall.
+3. Give your friends the address on that page. They choose **Other** as the server and enter it.
+4. To play on it yourself, click **Play on this server**.
 
-1. Open the launcher and go to **Host**. Click **Start**. The server runs as long as the launcher does. To close the
-   window meanwhile, tick **Keep running in the background when I close this window** in the settings.
-2. Click **Let them in** once, if it is there. It adds a rule to Windows Firewall, which needs your permission.
-3. Give your friends the address on that page. In their launcher they choose **Other** as the server and enter it.
-4. To play on it yourself, click **Play on this server**, or choose **This PC** as the server in the settings.
+Accounts are separate for every server, so everyone makes a new one on yours. Everyone also needs the same card data: an unmodified 0.9.24.3 or
+exactly the same mod.
 
-Accounts are separate for each server, so everyone creates a new one on yours.
+## Playing over the internet
 
-## Who can reach it?
+Works right away in your home network. For everyone else, forward the TCP ports **7777, 8445, 8447 and 8448** to your PC and share your public IP.
+Add **443** if someone still uses v1.0.3 or older.
 
-- **The same home network:** everyone with the address on the page.
-- **Over the internet:** forward the TCP ports **7777, 8445, 8447 and 8448** in your router to your PC and give your
-  friends your public address. Add **443** if somebody still uses a launcher up to v1.0.3. Some internet providers
-  share one address between customers (CGNAT); then this isn't possible. A network like Tailscale or Radmin VPN, or a
-  [rented server](SERVER_SETUP.md), works around that.
+If your provider uses CGNAT, port forwarding won't work. Use Tailscale, Radmin VPN or a [rented server](SERVER_SETUP.md) instead.
 
-## Rules and data
+## Settings and data
 
-- Whether **AI matches** count for the rank and the season of the **Midwinter Hunt** can be changed on the page, also
-  while the server runs.
-- **Open server folder** shows the accounts and progress (`gwent.db`) and the log (`server.log`). Copy the folder
-  to make a backup.
-- Did you host with the older `GwentServerHost.exe`? Put the new launcher into the same folder. It uses the accounts in
-  the `data` folder there.
+- The **Host** page has options for AI matches in ranked and for the Midwinter Hunt. They also work while the server is running.
+- **Open server folder** has the accounts (`gwent.db`) and the log (`server.log`). Copy the folder for a backup.
+- Coming from the old `GwentServerHost.exe`? Put the new launcher in the same folder, it uses the accounts in `data`.
 
-## Everyone needs the same card data
+## Problems
 
-The server takes the card data from your game. All players need the same: an unmodified 0.9.24.3, or exactly the same
-mod. Otherwise decks show the wrong cards.
-
-## Troubleshooting
-
-- **"Another program is already running a server"** or **"Another program uses port ..."** It may be the old host program.
-  Close it first.
-- **"The server did not start."** The message names the log file with the reason. **Copy report** contains its end.
-- **Friends get "No answer from the server".** Check that they use the address from the page, that the firewall lets
-  them in, and, over the internet, that the ports are forwarded.
+- **"Another program is already running a server"** or **"Another program uses port ..."**: probably the old host program, close it first.
+- **"The server did not start"**: the message says which log to check. **Copy report** includes the end of it.
+- **Friends get "No answer from the server"**: check the address, the firewall and the forwarded ports.

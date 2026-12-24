@@ -1280,8 +1280,9 @@ class SignIn(Base):
     def test_old_launchers_hear_of_the_new_one_once(self):
         start = lambda base, uid: call(f"{base}/token?grant_type=refresh_token&refresh_token=privateserver_{uid}")
         heard = lambda uid: "github.com" in call(f"{PUBLIC}/internal/game_invitations/pending/{uid}")[1].get("sender_name", "")
-        start(GAME, self.uid)
-        self.assertFalse(heard(self.uid))       # it isn't published yet
+        with unittest.mock.patch.object(server, "release_is_out", lambda: False):
+            start(GAME, self.uid)
+            self.assertFalse(heard(self.uid))
         with unittest.mock.patch.object(server, "release_is_out", lambda: True):
             start(DIRECT, self.uid + 1)
             self.assertFalse(heard(self.uid + 1))

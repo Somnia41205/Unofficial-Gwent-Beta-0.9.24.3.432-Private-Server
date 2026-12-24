@@ -125,7 +125,7 @@ namespace GwentBetaRestorationMod.Network
         // ---- names ---------------------------------------------------------------------
 
         private static readonly string[] Whole = {
-            "Marrow", "oatmilk", "Tilda_K", "Vesper", "nightjar", "Pietrus", "kasztan", "Brzoza", "Wolfram", "quietstorm", "LeChiffre88",
+            "Marrow", "oatmilk", "Tilda_K", "Vesper", "nightjar", "Pietrus", "kasztan", "Brzoza", "Wolfram", "quietstorm", "LeChiffre",
             "Dandelionwine", "MrPickles", "potatoknight", "Halvard", "Sunnmore", "Kalle_", "Bjornar", "sirocco", "Zefir", "Mokosz", "Lubomir",
             "Radek_PL", "Ognisty", "Kropka", "szarlotka", "tusk_and_tail", "GreyHeron", "Ostrich", "Papierowy", "wintermute_", "Kvothe21",
             "gibbet", "Barrowdown", "Hexagon", "notageralt", "RoachOnRoof", "roachintheroof", "LambertIsAPrick", "Toussaint1275", "drownerbait",
@@ -141,7 +141,7 @@ namespace GwentBetaRestorationMod.Network
             "Medved", "Snegir", "Sobaka", "Kotik", "Babushka", "Leshy", "Domovoy", "Vodyanoy", "Morozko", "Taiga", "Baikal", "Kefir", "Pelmeni",
             "Udon", "Tanuki", "Kitsune", "Onigiri", "Yuzu", "Matcha", "Sakana", "Hoshi", "Kumo", "Neko", "Ramune" };
         private static readonly string[] First = {
-            "Dark", "Silent", "Old", "Lazy", "Grumpy", "Lucky", "Salty", "Sleepy", "Red", "Black", "Iron", "Frozen", "Mad", "Tiny", "Angry", "Royal",
+            "Dark", "Silent", "Old", "Lazy", "Grumpy", "Lucky", "Salty", "Sleepy", "Red", "Grey", "Iron", "Frozen", "Mad", "Tiny", "Angry", "Royal",
             "Lost", "Wild", "Golden", "Hungry", "Drunk", "Sneaky", "Crimson", "Rusty", "Slow", "Broken", "Holy", "Lone", "Bitter", "Humble" };
         private static readonly string[] Second = {
             "Wolf", "Witcher", "Badger", "Dwarf", "Raven", "Knight", "Potato", "Nekker", "Goat", "Fox", "Bard", "Griffin", "Bear", "Turtle", "Monk",
@@ -155,6 +155,7 @@ namespace GwentBetaRestorationMod.Network
         private static string MakeName(Random random)
         {
             string number = random.Next(3) == 0 ? (random.Next(1975, 2003)).ToString() : random.Next(2) == 0 ? random.Next(1, 100).ToString() : random.Next(100, 1000).ToString();
+            if (number == "88") number = "87";      // also a neo-Nazi code
             double kind = random.NextDouble();
             if (kind < 0.42)
             {
