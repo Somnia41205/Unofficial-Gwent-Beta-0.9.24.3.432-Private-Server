@@ -964,6 +964,55 @@ class Direct(Base):
         self.assertEqual(self.data()["inventory"], {"1": 1})
 
 
+class Cards(Base):
+    # template: (faction, tier, rarity). 13 has no rarity in the kegs' pool, like Poor F'ing Infantry.
+    TEMPLATES = {10: (1, 2, 1), 11: (1, 8, 8), 12: (8, 4, 4), 13: (8, 2, 2)}
+
+    def setUp(self):
+        super().setUp()
+        known = {t: v for t, v in self.TEMPLATES.items() if t != 13}
+        for name, value in (("_faction_map", {t: v[0] for t, v in known.items()}),
+                            ("_tier_map", {t: v[1] for t, v in known.items()}),
+                            ("_rarity_map", {t: v[2] for t, v in self.TEMPLATES.items()}),
+                            ("_card_pool", {1: [10], 2: [], 4: [12], 8: [11]})):
+            patch = unittest.mock.patch.object(server, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def craft(self, full_id):
+        return call(f"{GAME}/users/{self.uid}/cards/craft", {"card_definition_id": full_id})[1]["user_card"]
+
+    def test_crafted_card_is_like_any_other(self):
+        self.assertEqual(self.craft(1100)["card_definition"],
+                         {"id": 1100, "card_template_id": 11, "rarity": 8, "premium": False, "is_deleted": False})
+        self.assertEqual(self.craft(1301)["card_definition"],
+                         {"id": 1301, "card_template_id": 13, "rarity": 2, "premium": True, "is_deleted": False})
+        self.assertEqual([c["card_definition"]["id"] for c in self.data()["cards"]], [1100, 1301])
+
+    def test_cards_crafted_before_are_repaired(self):
+        good = {"id": 1200, "card_template_id": 12, "rarity": 4, "premium": False, "is_deleted": False}
+        self.set(cards=[{"id": 1, "state": "Seen", "card_definition": {"id": 1301, "card_template_id": 1301, "rarity": 1,
+                                                                       "premium": False, "is_deleted": False}},
+                        {"id": 2, "state": "New", "card_definition": good}], experience=7)
+        server.repair_crafted_cards()
+        self.assertEqual(self.data()["cards"], [
+            {"id": 1, "state": "Seen", "card_definition": {"id": 1301, "card_template_id": 13, "rarity": 2,
+                                                           "premium": True, "is_deleted": False}},
+            {"id": 2, "state": "New", "card_definition": good}])
+        self.assertEqual(self.data()["experience"], 7)
+
+    def test_profile_counts_what_can_be_used(self):
+        # five normal and one premium bronze, only a premium gold, both kinds of a silver, and a card nobody knows
+        owned = [1000] * 5 + [1001, 1101, 1200, 1201, 9900]
+        self.set(cards=[{"id": n, "card_definition": {"id": i}} for n, i in enumerate(owned)])
+        counts = call(f"{GAME}/users/{self.uid}/cards/public")[1]["collection"]
+        used = {kind: {k: n for k, n in by.items() if n} for kind, by in counts.items()}
+        self.assertEqual(used, {"any": {"Neutral": 4, "NorthernKingdom": 1},
+                                "non_premium": {"Neutral": 3, "NorthernKingdom": 1},
+                                "premium": {"Neutral": 2, "NorthernKingdom": 1}})
+        self.assertEqual(set(counts["any"]), set(server.FACTION_INT_TO_GOG.values()))
+
+
 class StarterDecks(unittest.TestCase):
     def test_built_from_the_players_own_cards(self):
         cards = [{"id": n, "card_definition": {"card_template_id": t, "premium": p}}

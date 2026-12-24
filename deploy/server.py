@@ -258,6 +258,8 @@ _card_pool = None
 # Faction and tier (arena.py) lookup: {template_id: int}
 _faction_map = {}
 _tier_map = {}
+# Rarity: also of the few cards that exist but are never in a keg
+_rarity_map = {}
 
 # Maps FactionId integer values (from XML) to GOG wire strings used in API responses.
 # These are NOT the C# enum names — Monsters → "Monster", NorthernRealms → "NorthernKingdom"
@@ -604,12 +606,12 @@ def make_starter_decks(cards, user_id):
 def load_card_pool():
     """Parse card templates and group by rarity. Returns {rarity: [templateId, ...]},
     with empty lists when there is no card data."""
-    global _card_pool, _faction_map, _tier_map, CARD_TEMPLATES_FILE
+    global _card_pool, _faction_map, _tier_map, _rarity_map, CARD_TEMPLATES_FILE
     if _card_pool is not None:
         return _card_pool
 
     empty = {1: [], 2: [], 4: [], 8: []}
-    pool, factions, tiers = {rarity: [] for rarity in empty}, {}, {}
+    pool, factions, tiers, rarities = {rarity: [] for rarity in empty}, {}, {}, {}
 
     if CARD_TEMPLATES_FILE is None:
         CARD_TEMPLATES_FILE = find_card_templates_file()
@@ -631,6 +633,7 @@ def load_card_pool():
                     continue
                 rarity = int(rarity_el.text)
                 kind = int(kind_el.text)
+                rarities[tid] = rarity
                 if kind != 1:
                     continue
                 if rarity in pool:
@@ -653,8 +656,31 @@ def load_card_pool():
         return empty
 
     # All at once, so that a request in the meantime doesn't see half of the cards.
-    _faction_map, _tier_map, _card_pool = factions, tiers, pool
+    _faction_map, _tier_map, _rarity_map, _card_pool = factions, tiers, rarities, pool
     return _card_pool
+
+
+def card_definition(full_id):
+    """A card as it is stored, from its full number: template * 100, + 1 for premium."""
+    load_card_pool()
+    return {"id": full_id, "card_template_id": full_id // 100, "rarity": _rarity_map.get(full_id // 100, 1),
+            "premium": full_id % 100 == 1, "is_deleted": False}
+
+
+def repair_crafted_cards():
+    """Cards crafted before December 2026 were stored with the full number as their
+    template, as common and as not premium."""
+    for user in _db.load_users():
+        data, repaired = _db.load_data(user["id"]), 0
+        for card in data["cards"]:
+            definition = card.get("card_definition") or {}
+            if "id" in definition and definition.get("card_template_id") != definition["id"] // 100:
+                card["card_definition"] = card_definition(definition["id"])
+                repaired += 1
+        if repaired:
+            _db.save_data(data, user["id"])
+            print(f"[SERVER] Repaired {repaired} crafted cards of {user['username']!r}")
+
 
 def generate_keg_cards():
     """
@@ -1825,25 +1851,22 @@ class GwentHandler(BaseHTTPRequestHandler):
             non_premium_counts = {k: 0 for k in faction_keys}
             premium_counts     = {k: 0 for k in faction_keys}
 
-            # The game's max (875) represents a complete standard-only collection.
-            # any/non_premium count standard copies; premium counts premium copies.
-            # A full standard+premium collection should show 875/875 on each bar.
+            # The game works out the maximum itself (875 with the original cards): three
+            # of each bronze card and one of every other. So only copies that fit into
+            # a deck count, no matter whether they are premium.
+            copies = {}
             for card in data["cards"]:
-                full_id = card["card_definition"]["id"]
-                template_id = full_id // 100
-                is_premium = (full_id % 100) == 1
-                faction_int = _faction_map.get(template_id)
-                if faction_int is None:
-                    continue
-                faction_str = FACTION_INT_TO_GOG.get(faction_int)
+                template_id, version = divmod(card["card_definition"]["id"], 100)
+                copies.setdefault(template_id, [0, 0])[version == 1] += 1
+            for template_id, (normal, premium) in copies.items():
+                faction_str = FACTION_INT_TO_GOG.get(_faction_map.get(template_id))
                 if faction_str is None:
                     continue
-                if is_premium:
-                    premium_counts[faction_str] += 1
-                else:
-                    any_counts[faction_str] += 1
-                    non_premium_counts[faction_str] += 1
-                    
+                usable = 3 if _tier_map[template_id] == 2 else 1
+                any_counts[faction_str] += min(usable, normal + premium)
+                non_premium_counts[faction_str] += min(usable, normal)
+                premium_counts[faction_str] += min(usable, premium)
+
             favourite_card_id = data.get("favourite_card_id", 11210101)
             favourite_faction_id = data.get("favourite_faction") or "Neutral"
             self.send_json({
@@ -2620,20 +2643,12 @@ class GwentHandler(BaseHTTPRequestHandler):
 
         # Craft card
         elif re.match(r"^/users/\d+/cards/craft$", path):
-            card_def_id = body.get("card_definition_id", 0)
-            is_premium = bool(body.get("is_premium", False))
-            if not is_premium:
-                is_premium = str(card_def_id).endswith("2")
-            rarity = body.get("rarity", 1)
             apply_currency_modifications(body.get("expected_currency_modification", []), uid)
             new_id = data["next_card_id"]
             data["next_card_id"] += 1
             new_card = {
                 "id": new_id,
-                "card_definition": {
-                    "id": card_def_id, "card_template_id": card_def_id,
-                    "rarity": rarity, "premium": is_premium, "is_deleted": False
-                },
+                "card_definition": card_definition(int(body["card_definition_id"])),
                 "state": "New"
             }
             data["cards"].append(new_card)
@@ -3615,6 +3630,9 @@ class DirectHandler(GwentHandler):
 
 
 if __name__ == "__main__":
+    if USE_SQLITE:
+        repair_crafted_cards()
+
     direct_server = ThreadedHTTPServer(("0.0.0.0", DIRECT_PORT), DirectHandler)
     _threading.Thread(target=direct_server.serve_forever, daemon=True).start()
     print(f"[SERVER] Direct connections (plain HTTP) on port {DIRECT_PORT}")
