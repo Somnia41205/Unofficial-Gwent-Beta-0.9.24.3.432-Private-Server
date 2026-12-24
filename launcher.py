@@ -194,7 +194,8 @@ def ask_server(server, path, body=None):
         error.refused = not error.busy
         raise error from None
     except (OSError, ValueError):
-        raise ServerError("No answer from the server. It may be offline, or too old for this launcher.") from None
+        raise ServerError("No answer from the server. It's offline, or your connection has a problem. "
+                          "If others can play, restart your router.") from None
 
 
 def _account(answer):

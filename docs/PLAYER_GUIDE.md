@@ -69,7 +69,8 @@ clock. If you don't want these messages, switch them off in the launcher's setti
 - **"This needs your permission once."** Press the button again and choose **Yes** when Windows asks.
 - **"You're in line."** Very many players are arriving at the same moment. Leave the launcher open, it starts the game as
   soon as there is room.
-- **"No answer from the server."** It may be offline. If the list of players is empty too, try again later. On a
+- **"No answer from the server."** It may be offline, or your internet connection has a problem. If other players can
+  connect, restart your router: sometimes only a part of the connection fails, and most websites still work. On a
   friend's server, check that it is running and that the address is right.
 - **The game doesn't start or behaves oddly.** Press **Check and repair** in the settings.
 - **It can't find the game.** Choose the folder that contains `Gwent.exe`.

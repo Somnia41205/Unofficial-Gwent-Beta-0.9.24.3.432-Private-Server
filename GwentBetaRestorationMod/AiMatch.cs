@@ -17,6 +17,7 @@ using HarmonyLib;
 using MelonLoader;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using RedInput;
 using RedTools;
 using UnityEngine;
 
@@ -28,14 +29,16 @@ namespace GwentBetaRestorationMod.Network
     /// against a person, and the results screen shows the XP and crown pages. The AI poses as a
     /// <see cref="FakePlayer"/> and plays as well as people of that rank would.
     ///
-    /// The player chooses on the match setup screen: "offer" (default: ask after ai_wait_seconds
-    /// without an opponent), "always" (don't search at all) or "never". The Arena follows it too.
+    /// The player chooses on the match setup screen and in the Arena: "offer" (default: ask after
+    /// ai_wait_seconds without an opponent), "always" (don't search at all) or "never". It is one
+    /// choice for all of them.
     /// </summary>
     internal static class AiMatch
     {
         private static string _setting;                 // until the player has chosen
         private static MelonPreferences_Entry<string> _choice;
         private static float _wait;
+        private static InputButtonContainer.PairBinding _arenaButton;
 
         private static float _searchingSince = -1f;     // < 0: not searching
         private static PopupData _offer;                // the open question, if any
@@ -61,6 +64,8 @@ namespace GwentBetaRestorationMod.Network
             Patch(harmony, typeof(AppArenaMatchmakingState), "OnMatchMakingCanceled", nameof(ArenaSearchCancelled), null);
             Patch(harmony, typeof(AppGameOutcomeState), "SetupOutcomeScreenForArena", null, nameof(FillArenaPage));
             Patch(harmony, typeof(UIMatchSetupPanel), "InitializeAndShow", null, nameof(ShowChoice));
+            Patch(harmony, typeof(AppArenaSelectEncounter_BrowseState), "PrepareInputBindings", null, nameof(ShowArenaChoice));
+            Patch(harmony, typeof(AppArenaSelectEncounter_BrowseState), "CleanupInputBindings", nameof(RemoveArenaChoice), null);
             MelonLogger.Msg("[AiMatch] AI opponents: " + Setting + ", after " + _wait + " s.");
         }
 
@@ -73,24 +78,46 @@ namespace GwentBetaRestorationMod.Network
 
         private static string Setting { get { return String.IsNullOrEmpty(_choice.Value) ? _setting : _choice.Value; } }
 
+        private static readonly string[] Values = { "offer", "always", "never" };
+
+        private static List<string> Texts { get { return new List<string> { "Ask after " + _wait + " seconds", "Always", "Never" }; } }
+
+        private static int Chosen { get { return Math.Max(0, Array.IndexOf(Values, Setting)); } }
+
+        private static string Caption() { return "AI opponent: " + Texts[Chosen]; }
+
+        private static void Choose(int number)
+        {
+            _choice.Value = Values[number];
+            MelonPreferences.Save();
+        }
+
         private static void ShowChoice(UIMatchSetupPanel __instance, MatchSetupConfigData config)
         {
             MatchSetupMultiConfigData online = config as MatchSetupMultiConfigData;
             if (online == null || !HasAi(online.GameType)) { DropList.Remove(__instance, "AiOpponent"); return; }
-            string[] values = { "offer", "always", "never" };
-            List<string> texts = new List<string> { "Ask after " + _wait + " seconds", "Always", "Never" };
             try
             {
-                new DropList(__instance, "AiOpponent", new Vector2(0f, -168f), 330f,
-                    () => "AI opponent: " + texts[Math.Max(0, Array.IndexOf(values, Setting))],
-                    () => new List<DropList.Group> { new DropList.Group { Items = texts } },
-                    picked =>
-                    {
-                        _choice.Value = values[picked];
-                        MelonPreferences.Save();
-                    });
+                new DropList(__instance, "AiOpponent", new Vector2(0f, -168f), 330f, Caption,
+                    () => new List<DropList.Group> { new DropList.Group { Items = Texts } }, Choose);
             }
             catch (Exception e) { MelonLogger.Warning("[AiMatch] AI choice: " + e); }
+        }
+
+        // The Arena has no match setup screen, and nothing a list could be made of. So the choice is
+        // in the bar with "Exit", and every click takes the next one.
+        private static void ShowArenaChoice(AppArenaSelectEncounter_BrowseState __instance)
+        {
+            _arenaButton = __instance.Panel.ButtonsPanel.AddPairBinding(Caption(), EInputKey.X, delegate
+            {
+                Choose((Chosen + 1) % Values.Length);
+                _arenaButton.SetText(Caption(), true);
+            }, siblingIndex: 0, useRawText: true);
+        }
+
+        private static void RemoveArenaChoice(AppArenaSelectEncounter_BrowseState __instance)
+        {
+            __instance.Panel.ButtonsPanel.RemovePairBinding(_arenaButton);
         }
 
         private static bool HasAi(EGameType type)

@@ -26,9 +26,9 @@ real matches against other people.
 - **Hear when somebody is looking for a match,** in the game's menus and, if you like, from the
   launcher while you do something else.
 - **An AI opponent when nobody is around:** casual, ranked and the Arena offer one after 45
-  seconds, with the same rewards. On the match setup screen you can also choose to always play
-  against the AI, or never. These opponents have made-up player profiles and play as well as
-  people of their rank would.
+  seconds, with the same rewards. On the match setup screen, or below the contracts in the Arena,
+  you can also choose to always play against the AI, or never. These opponents have made-up
+  player profiles and play as well as people of their rank would.
 - **Ranked play:** a new season every month with the open beta's 21 ranks, themes and
   rewards, and a leaderboard with regions. You start each season with half your points.
   You meet players of your own rank first, then similar ranks, then the closest one.
