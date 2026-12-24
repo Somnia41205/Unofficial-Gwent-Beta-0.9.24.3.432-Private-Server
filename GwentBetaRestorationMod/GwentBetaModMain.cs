@@ -55,6 +55,7 @@ namespace GwentBetaRestorationMod
             Network.DirectConnect.Apply(_harmony);
             Network.SmartAIMatches.Apply(_harmony);
             Network.HolidayEvents.Apply(_harmony);
+            Network.OnlinePlayers.Apply(_harmony);
 
             _harmony.PatchAll(typeof(GwentBetaModMain).Assembly);
             LoggerInstance.Msg("All Harmony patches applied (except deferred ones).");
@@ -1882,6 +1883,7 @@ namespace GwentBetaRestorationMod
                             MelonLoader.MelonLogger.Msg("[GameInvite] Received invitation inv_id=" + invId + " from=" + senderName);
                             MelonLoader.MelonCoroutines.Start(FireInvitationCoroutine(__instance, senderName, invId));
                         }
+                        if (obj != null) Network.OnlinePlayers.Heard(obj);
                         // ── Friends-list sync (piggybacked on the same response) ──
                         // The server includes the authoritative friends/pending ID sets.
                         // We diff against the last known sets and drive ContactsFacade's

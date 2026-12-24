@@ -185,8 +185,12 @@ class Server(unittest.TestCase):
         with self.assertRaisesRegex(launcher.ServerError, "already taken"):
             launcher.register_user("127.0.0.1", "newcomer", False)
         server._last_seen[uid] = time.time()
-        self.assertEqual(launcher.ask_server("127.0.0.1", "/online"), {"players": [{"name": "Newcomer", "status": "menus"}]})
-        launcher.ask_server("127.0.0.1", "/online/visibility", {"username": "Newcomer", "id": uid, "visible": False})
+        player, = launcher.ask_server("127.0.0.1", "/online")["players"]
+        self.assertEqual((player["name"], player["status"]), ("Newcomer", "menus"))
+        me = {"username": "Newcomer", "id": uid}
+        self.assertEqual(launcher.ask_server("127.0.0.1", "/online/visibility", me), {"visible": True})
+        launcher.ask_server("127.0.0.1", "/online/visibility", dict(me, visible=False))
+        self.assertEqual(launcher.ask_server("127.0.0.1", "/online/visibility", me), {"visible": False})
         self.assertEqual(launcher.ask_server("127.0.0.1", "/online"), {"players": []})
 
     def test_server_not_there(self):

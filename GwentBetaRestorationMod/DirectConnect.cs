@@ -51,6 +51,7 @@ namespace GwentBetaRestorationMod.Network
         /// <summary>For the mod's own requests to server.py; only valid with a login.json.</summary>
         internal static string WebAddress { get { return "http://" + _login.server + ":" + WebPort; } }
         internal static string UserId { get { return _login.user_id; } }
+        internal static string UserName { get { return _login.username; } }
 
         // Patched by hand and not with [HarmonyPatch]: MelonLoader applies attribute patches a
         // second time, which would sign in twice.

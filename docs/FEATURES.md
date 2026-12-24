@@ -33,6 +33,11 @@ real matches against other people.
 - **Daily quests:** a new one every day at 00:00 UTC, up to three at a time, for 40 to
   80 ore each. You can swap one a day. Matches against the AI count too.
 - **Challenges:** the 30 original leader challenges, with their leader cards and other rewards.
+- **Who's online:** the main menu says how many others are in the game. The contacts window has
+  a new section, **Online**, where you can look at their profiles, challenge them and invite
+  them as friends. If you don't want to be listed there, switch off **Show Others When I'm
+  Online** in the game's settings, under **General**, or in the launcher. You still count in
+  the number, and your friends still see you.
 - **The Midwinter Hunt:** the original holiday event, every winter from 19 December to
   9 January. Six matches with Geralt, Djenge Frett and the Phoenix, with an expert mode and
   the original rewards, including the Phoenix avatar. To play it at any time, set

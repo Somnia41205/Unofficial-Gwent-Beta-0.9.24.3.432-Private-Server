@@ -347,7 +347,43 @@ class Queues(Base):
         hide(self.uid, True)
         server._last_seen[self.uid + 1] -= 60
         self.assertEqual(list(online()), [a])
-        self.assertNotIn(str(self.uid), str(call(DIRECT + "/online")[1]["players"][0]["status"]))
+        # hidden players count, but are not listed, and the poll says who is hidden
+        poll = lambda uid: {k: v for k, v in call(f"{PUBLIC}/internal/game_invitations/pending/{uid}")[1].items() if k in ("online", "visible")}
+        poll(self.uid + 1)
+        hide(self.uid, False)
+        self.assertEqual((poll(self.uid), poll(self.uid + 1)), ({"online": "1", "visible": "false"}, {"online": "1", "visible": "true"}))
+        self.assertEqual(call(DIRECT + "/online/visibility", {"username": a, "id": self.uid})[1], {"visible": False})
+
+    def test_temporary_ids(self):
+        """The online list lets you visit, befriend and challenge others, but not sign in as them."""
+        other = 1700000000000000 + self.uid
+        db.save_user({"id": other, "username": "Stranger"})
+        server.save_data(server.load_data(self.uid), other)
+        call(f"{PUBLIC}/internal/game_invitations/pending/{other}")
+        data = server.load_data(other)
+        data.update(equipped_vanity=[{"id": 45020, "category": "Avatar"}], decks=[{"id": 1}])
+        server.save_data(data, other)
+        text = json.dumps(call(DIRECT + "/online")[1])
+        self.assertNotIn(str(other), text)
+        shown, = json.loads(text)["players"]
+        self.assertEqual((shown["name"], shown["avatar"], shown["border"]), ("Stranger", 45020, 39999))
+        number = shown["id"]
+        self.assertEqual(call(DIRECT + "/online")[1]["players"][0]["id"], number)
+        pages = [f"/host/seawolf-profile.gog.com/users/{number}/public", f"/host/seawolf-inventory.gog.com/users/{number}/public",
+                 f"/host/seawolf-rankings.gog.com/users/{number}/public", f"/host/seawolf-deck.gog.com/users/{number}/cards/public?_gog_request_id=1",
+                 f"/users?_gog_request_id=1&ids={number}"]
+        for page in pages:
+            status, answer = call(DIRECT + page)
+            self.assertEqual(status, 200, page)
+            self.assertNotIn(str(other), json.dumps(answer), page)
+        self.assertEqual((answer["id"], answer["username"]), (number, "Stranger"))
+        status, answer = call(f"{DIRECT}/users/{self.uid}/friends/{number}?_gog_request_id=1", {"status": 1}, "PUT")
+        self.assertEqual((status, answer["user_id_2"] in (number, int(number))), (200, True))
+        self.assertEqual(server._friends[other][self.uid], 3)
+        call(f"{PUBLIC}/internal/game_invitations/{number}", {"sender_id": self.uid, "connection_string": "c"})
+        self.assertEqual(call(f"{PUBLIC}/internal/game_invitations/pending/{other}")[1]["inv_id"], "c")
+        self.assertEqual(call(f"{DIRECT}/token?grant_type=password&password={number}&username=Stranger")[0], 401)
+        self.assertEqual([len(call(f"{DIRECT}/users/{uid}/decks")[1]["items"]) for uid in (other, number)], [1, 0])
 
 
 class Ranked(Base):

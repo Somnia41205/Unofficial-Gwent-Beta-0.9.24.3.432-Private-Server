@@ -624,7 +624,7 @@ class GwentLauncher(tk.Tk):
         self.online_list = tk.Label(frame, text="", font=("Segoe UI", 9), fg=FG_DIM, bg=BG_DARK,
                                     justify="left")
         self.online_list.pack()
-        self.visible_var = tk.BooleanVar(value=self.cfg.get("show_online", True))
+        self.visible_var = tk.BooleanVar(value=True)   # the server knows, see refresh_online
         tk.Checkbutton(frame, text="Show others when I'm online", variable=self.visible_var,
                        command=self.change_visibility, font=("Segoe UI", 8), fg=FG_DIM, bg=BG_DARK,
                        selectcolor=BG_INPUT, activebackground=BG_DARK, activeforeground=FG_TEXT,
@@ -646,12 +646,17 @@ class GwentLauncher(tk.Tk):
                 title.config(text="Can't reach the server", fg=ERROR_FG)
                 names.config(text="")
             else:
-                heading, lines = describe_online(answer["players"])
+                players, visible = answer
+                self.visible_var.set(visible)
+                heading, lines = describe_online(players)
                 title.config(text=heading, fg=FG_TEXT)
                 names.config(text="\n".join(lines[:6] + (["..."] if len(lines) > 6 else [])))
             title.after(ONLINE_REFRESH_MS, self.refresh_online)
 
-        self.in_background(lambda: ask_server(host, "/online"), done)
+        # The game's settings have the same switch, so ask each time.
+        me = {"username": self.cfg["username"], "id": self.cfg["user_id"]}
+        self.in_background(lambda: (ask_server(host, "/online")["players"],
+                                    ask_server(host, "/online/visibility", me)["visible"]), done)
 
     def change_visibility(self):
         visible = self.visible_var.get()
@@ -661,9 +666,6 @@ class GwentLauncher(tk.Tk):
             if error:
                 self.launch_status.config(text=error, fg=ERROR_FG, wraplength=350)
                 self.visible_var.set(not visible)
-            else:
-                self.cfg["show_online"] = visible
-                save_config(self.cfg)
 
         self.in_background(lambda: ask_server(self.cfg["server_ip"], "/online/visibility", body), done)
 

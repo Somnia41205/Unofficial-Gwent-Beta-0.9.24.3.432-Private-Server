@@ -867,26 +867,55 @@ def pair_if_possible(ticket):
               f"after {time.time() - host['created']:.0f} s and {time.time() - client['created']:.0f} s")
 
 
+_public_info = {}     # { user_id: (visible, worn items) }, until the account is saved again
+_temporary_ids = {}   # { temporary ID: user_id }, see temporary_id
+
+
+def public_info(uid):
+    """Whether a player wants to be listed as online, and {"avatar", "border", "title"}."""
+    if uid not in _public_info:
+        data = load_data(uid)
+        worn = {"avatar": 40008, "border": 39999, "title": 29999}
+        worn.update({v["category"].lower(): v["id"] for v in data.get("equipped_vanity", [])})
+        _public_info[uid] = (not data.get("hide_online"), worn)
+    return _public_info[uid]
+
+
+def temporary_id(uid):
+    """The number that stands for a player in the online list, until the server restarts. User
+    IDs work as passwords, so they can't be in there. It only opens the public pages, and
+    works for friend requests and challenges (see TEMPORARY_ID)."""
+    for number, user_id in list(_temporary_ids.items()):
+        if user_id == uid:
+            return number
+    number = random.randrange(10**16, 7 * 10**16)   # longer than user IDs, and GOG's library takes 56 bits
+    _temporary_ids[number] = uid
+    return number
+
+
+def is_online(uid):
+    return time.time() - _last_seen.get(uid, 0) < PRESENCE_ONLINE_WINDOW
+
+
 def online_players():
-    """Who is in the game right now, for the launcher: [{"name", "status"}].
-    No user IDs, because they work as passwords. status is "menus", "playing",
-    or "searching:<queue>"."""
-    now = time.time()
+    """Who is in the game right now and wants to be seen, for the launcher and the game:
+    [{"name", "status", "id", "avatar", "border", "title"}]. The id is a temporary one.
+    status is "menus", "playing", or "searching:<queue>"."""
     with _mm_lock:
         searching = {t["account_id"]: t["type"] for t in waiting_tickets()}
     players = []
-    for uid, seen in list(_last_seen.items()):
-        if now - seen >= PRESENCE_ONLINE_WINDOW:
+    for uid in list(_last_seen):
+        if not is_online(uid):
             continue
         user = _db.get_user_by_id(uid) if USE_SQLITE else None
-        if user is None or load_data(uid).get("hide_online"):
+        if user is None or not public_info(uid)[0]:
             continue
         if uid in searching:
             status = "searching:" + searching[uid]
         else:
             metadata = _presence.get(uid, {}).get("data", {}).get("metadata", "")
             status = "playing" if '"Game"' in metadata else "menus"
-        players.append({"name": user["username"], "status": status})
+        players.append(dict(public_info(uid)[1], name=user["username"], status=status, id=str(temporary_id(uid))))
     return sorted(players, key=lambda p: p["name"].lower())
 
 
@@ -948,6 +977,7 @@ def load_data(user_id=None):
 def save_data(data, user_id=None):
     if USE_SQLITE:
         _db.save_data(data, user_id)
+        _public_info.pop(int(user_id or 0), None)
         return
     if user_id:
         filepath = _user_data_path(user_id)
@@ -1592,7 +1622,23 @@ def trigger_broker(payload, data):
         print(f"[BROKER TRIGGER] Failed: {e}")
 
 
+# The only requests that take a temporary ID: the public pages of a player, the name, and a friend request.
+TEMPORARY_ID = re.compile(r"(?<=/users/)\d+(?=/(?:cards/)?public(?:\?|$))|(?<=[?&]ids=)\d+(?=&|$)|(?<=/friends/)\d+(?=\?|$)")
+
+
 class GwentHandler(BaseHTTPRequestHandler):
+
+    def parse_request(self):
+        """Puts the user ID in the place of a temporary one. The answer gets the temporary one again."""
+        self.hidden_id = None
+        if not super().parse_request():
+            return False
+        m = TEMPORARY_ID.search(self.path)
+        uid = m and _temporary_ids.get(int(m.group()))
+        if uid:
+            self.hidden_id = (str(uid).encode(), m.group().encode())
+            self.path = self.path[:m.start()] + str(uid) + self.path[m.end():]
+        return True
 
     def log_message(self, format, *args):
         # Suppress noisy repeated token refresh requests
@@ -1602,6 +1648,8 @@ class GwentHandler(BaseHTTPRequestHandler):
 
     def send_json(self, obj, status=200):
         body = json.dumps(obj).encode()
+        if self.hidden_id:
+            body = body.replace(*self.hidden_id)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", len(body))
@@ -2554,18 +2602,19 @@ class GwentHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(e)}, status=500)
             return
 
-        # ---- Show or hide a player in /online ----
+        # ---- Show or hide a player in /online. Without "visible" it only tells ----
         if path == "/online/visibility":
             body = json.loads(raw_body) if raw_body else {}
             user = find_user_by_login(str(body.get("username", "")), body.get("id"))
             if user is None:
                 self.send_json({"error": "Username and user ID do not match"}, status=404)
                 return
-            with _request_lock(user["id"]):
-                data = load_data(user["id"])
-                data["hide_online"] = not body.get("visible", True)
-                save_data(data, user["id"])
-            self.send_json({"visible": not data["hide_online"]})
+            if "visible" in body:
+                with _request_lock(user["id"]):
+                    data = load_data(user["id"])
+                    data["hide_online"] = not body["visible"]
+                    save_data(data, user["id"])
+            self.send_json({"visible": public_info(user["id"])[0]})
             return
 
         # ---- Username change ----
@@ -3479,6 +3528,10 @@ class InternalHandler(BaseHTTPRequestHandler):
                 # friends_list = accepted friends; pending_list = incoming requests.
                 "friends_list": ",".join(str(fid) for fid, st in fmap.items() if st == 2),
                 "pending_list": ",".join(str(fid) for fid, st in fmap.items() if st == 3),
+                # How many others are in the game, even those who don't want to be listed,
+                # and whether this player is.
+                "online": str(sum(uid != target_id and is_online(uid) for uid in list(_last_seen))),
+                "visible": str(public_info(target_id)[0]).lower(),
             }
             _last_seen[target_id] = __import__("time").time()
             if queue:
@@ -3503,6 +3556,7 @@ class InternalHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if re.match(r"^/internal/game_invitations/\d+$", self.path):
             target_id = int(self.path.split("/")[-1])
+            target_id = _temporary_ids.get(target_id, target_id)
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length)) if length else {}
             sender_id = int(body.get("sender_id", 0) or 0)

@@ -157,12 +157,11 @@ namespace GwentBetaRestorationMod.Network
 
         internal static void Ask(string path, Action<string> onAnswer)
         {
-            string url = DirectConnect.WebAddress + path;
             ThreadPool.QueueUserWorkItem(delegate (object state)
             {
                 try
                 {
-                    using (WebClient web = new WebClient()) onAnswer(web.DownloadString(url));
+                    using (WebClient web = new WebClient()) onAnswer(web.DownloadString(DirectConnect.WebAddress + path));
                 }
                 catch (Exception e)
                 {
