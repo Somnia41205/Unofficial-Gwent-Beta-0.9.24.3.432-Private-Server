@@ -50,6 +50,7 @@ namespace GwentBetaRestorationMod.Network
 
         /// <summary>For the mod's own requests to server.py; only valid with a login.json.</summary>
         internal static string WebAddress { get { return "http://" + _login.server + ":" + WebPort; } }
+        internal static bool Active { get { return _login != null; } }
         internal static string UserId { get { return _login.user_id; } }
         internal static string UserName { get { return _login.username; } }
 

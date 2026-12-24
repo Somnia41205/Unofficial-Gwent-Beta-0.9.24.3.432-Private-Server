@@ -38,6 +38,13 @@ real matches against other people.
   them as friends. If you don't want to be listed there, switch off **Show Others When I'm
   Online** in the game's settings, under **General**, or in the launcher. You still count in
   the number, and your friends still see you.
+- **Chat with friends** who are in the game. The server passes messages on and doesn't keep
+  them, so there is no history. If your friend isn't in the game, you see that the message
+  wasn't delivered.
+- **Player search** in the contacts window, by name.
+- **"Good game"** on the results screen gives your opponent 5 ore, once per match.
+- **Broken connections:** if a player loses the connection in a match, the game reconnects by
+  itself and the match goes on. Whoever isn't back after 50 seconds loses.
 - **The Midwinter Hunt:** the original holiday event, every winter from 19 December to
   9 January. Six matches with Geralt, Djenge Frett and the Phoenix, with an expert mode and
   the original rewards, including the Phoenix avatar. To play it at any time, set

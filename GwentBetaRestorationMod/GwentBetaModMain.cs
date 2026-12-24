@@ -1395,8 +1395,9 @@ namespace GwentBetaRestorationMod
             try
             {
                 // Only the authority client knows both players' real crowns.
-                if (!GameModeMask.SuppressServerMode)
+                if (!GameModeMask.SuppressServerMode && !Network.OpponentLeft.RefereeIsGone)
                     return;
+                Network.OpponentLeft.RefereeIsGone = false;
 
                 GameController gc = __instance.GameController;
                 if (gc == null || gc.PlayerManager == null)
@@ -1884,6 +1885,7 @@ namespace GwentBetaRestorationMod
                             MelonLoader.MelonCoroutines.Start(FireInvitationCoroutine(__instance, senderName, invId));
                         }
                         if (obj != null) Network.OnlinePlayers.Heard(obj);
+                        if (obj != null) Network.FriendChat.Heard(obj);
                         // ── Friends-list sync (piggybacked on the same response) ──
                         // The server includes the authoritative friends/pending ID sets.
                         // We diff against the last known sets and drive ContactsFacade's

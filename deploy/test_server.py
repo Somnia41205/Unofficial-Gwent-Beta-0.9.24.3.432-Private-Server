@@ -10,6 +10,7 @@ import base64
 import json
 import os
 import sqlite3
+import struct
 import sys
 import tempfile
 import threading
@@ -19,6 +20,8 @@ import unittest.mock
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+
+import websockets
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -129,8 +132,8 @@ class Base(unittest.TestCase):
     def data(self, uid=None):
         return db.load_data(uid or self.uid)
 
-    def amount(self, currency):
-        return server.get_currency(self.data(), currency)["amount"]
+    def amount(self, currency, uid=None):
+        return server.get_currency(self.data(uid), currency)["amount"]
 
     def set(self, **values):
         d = self.data()
@@ -354,6 +357,40 @@ class Queues(Base):
         self.assertEqual((poll(self.uid), poll(self.uid + 1)), ({"online": "1", "visible": "false"}, {"online": "1", "visible": "true"}))
         self.assertEqual(call(DIRECT + "/online/visibility", {"username": a, "id": self.uid})[1], {"visible": False})
 
+    def test_player_search(self):
+        me, friend, other = 1700000000000000 + self.uid, 1700000000100000 + self.uid, 1700000000200000 + self.uid
+        for uid, name in ((me, "Seeker"), (friend, "Old Friend"), (other, "Someone")):
+            db.save_user({"id": uid, "username": name})
+        server._friends[me] = {friend: 2}
+        find = lambda name: call(f"{DIRECT}/users?_gog_request_id=1&allows_be_searched=use_privacy_settings&username={name}", uid=me)[1]
+        self.assertEqual(find("old+friend")["id"], str(friend))
+        found = find("SOMEONE")
+        self.assertEqual((found["username"], server._temporary_ids[int(found["id"])]), ("Someone", other))
+        self.assertEqual([find(name)["total_count"] for name in ("Seeker", "Nobody")], [0, 0])
+
+    def test_avatars_of_many_players(self):
+        number = server.temporary_id(self.uid + 1)
+        data = server.load_data(self.uid)
+        data["equipped_vanity"] = [{"id": 45020, "category": "Avatar"}]
+        server.save_data(data, self.uid)
+        items = call(f"{DIRECT}/host/seawolf-inventory.gog.com/users/public?user_ids={self.uid},{number}&_version=14")[1]["items"]
+        self.assertEqual([(i["user_id"], sorted(e["id"] for e in i["equipped"])) for i in items],
+                         [(self.uid, [29999, 39999, 45020]), (number, [29999, 39999, 40008])])
+        self.assertEqual({e["item_definition"]["item_template"]["category"] for e in items[0]["equipped"]}, {"Avatar", "Border", "Title"})
+
+    def test_chat(self):
+        a, b = self.uid, self.uid + 1
+        poll = lambda uid: json.loads(call(f"{PUBLIC}/internal/game_invitations/pending/{uid}")[1].get("chat", "[]"))
+        say = lambda text, id=a, to=b: call(DIRECT + "/chat", {"username": f"p{a}", "id": id, "to": str(to), "text": text})[1]["delivered"]
+        server._friends[a], server._friends[b] = {b: 2}, {a: 2}
+        self.assertFalse(say("too early"))
+        self.assertEqual(poll(b), [])
+        self.assertEqual([say("hi"), say("wie geht's? \U0001f600"), say("not me", id=b), say("no friend", to=a)], [True, True, False, False])
+        self.assertEqual(poll(b), [{"from": str(a), "text": "hi"}, {"from": str(a), "text": "wie geht's? \U0001f600"}])
+        self.assertEqual((poll(b), server._chat), ([], {}))      # passed on and forgotten
+        server._friends[a] = {}
+        self.assertFalse(say("not a friend any more"))
+
     def test_temporary_ids(self):
         """The online list lets you visit, befriend and challenge others, but not sign in as them."""
         other = 1700000000000000 + self.uid
@@ -516,6 +553,24 @@ class Ranked(Base):
         self.finish(11)
         self.assertEqual((self.row()["points"], self.row()["wins"], self.row()["losses"]), (0, 0, 1))
 
+    def test_good_game(self):
+        self.pair()
+        game = int(time.time())
+        gg = lambda uid, game: call(f"{DIRECT}/host/seawolf-games-log.gog.com/games/{game}/gg", {"username": f"p{uid}"}, uid=uid)[0]
+        self.assertEqual(gg(self.uid, 5), 200)          # an AI opponent: nobody to pay
+        for uid in (self.uid, self.uid + 1):
+            self.finish(game, won=uid == self.uid, uid=uid)
+        ore = [self.amount(1, uid) for uid in (self.uid, self.uid + 1)]
+        sent.clear()
+        self.assertEqual([gg(self.uid, game), gg(self.uid, game)], [200, 200])     # only pays once
+        self.assertEqual([self.amount(1, uid) for uid in (self.uid, self.uid + 1)], [ore[0], ore[1] + 5])
+        message, = sent
+        self.assertEqual((message["type"], message["target_user_id"], message["payload"]["sender"]["username"], message["context"]["game_id"]),
+                         ("good_game", str(self.uid + 1), f"p{self.uid}", game))
+        self.assertEqual((self.data(self.uid)["ggs_sent"], self.data(self.uid + 1)["ggs_received"]), (3, 1))
+        gg(self.uid + 1, game)
+        self.assertEqual(self.amount(1), ore[0] + 5)
+
     def test_points_depend_on_the_opponent(self):
         change = seasons.points_change
         self.assertEqual([change("win", 1000), change("loss", 1000), change("draw", 1000, 0)], [50, -50, 0])
@@ -533,10 +588,9 @@ class Ranked(Base):
         self.assertEqual((self.row()["points"], self.row(self.uid + 1)["points"]), (1060, 1440))
 
     def test_what_the_relay_passes_on(self):
-        ws = unittest.mock.AsyncMock()
+        player = unittest.mock.AsyncMock()
         def finish(run):
-            tracker = {"lock": asyncio.Lock(), "ws1": ws, "ws2": ws, "service_id_1": 7, "service_id_2": 8,
-                       "ctr1": {"val": 0, "lock": asyncio.Lock()}, "ctr2": {"val": 0, "lock": asyncio.Lock()}}
+            tracker = {"lock": asyncio.Lock(), "players": (player, player), "service_id_1": 7, "service_id_2": 8, "game_id": 9}
             with unittest.mock.patch.object(relay, "trigger_broker_profile_progress") as told, \
                     unittest.mock.patch.object(relay.asyncio, "sleep", unittest.mock.AsyncMock()):
                 asyncio.run(run(tracker))
@@ -545,9 +599,12 @@ class Ranked(Base):
                          [{"cards_played": [5], "hand_cards": 1, "rounds": 3}, {"cards_played": [6, 7], "hand_cards": 2, "rounds": 3}])
         self.assertEqual(relay._reports({"p1": 2, "c1": [5], "c2": []}), [{"cards_played": [5]}, {"cards_played": []}])
         # without a report nobody is said to have won
-        self.assertEqual(finish(lambda t: relay._finish_without_report(t, 9, "9")),
+        self.assertEqual(finish(lambda t: relay._finish_without_report(t)),
                          [(2, 9, "7", False, {}), (2, 9, "8", False, {})])
-        self.assertEqual(finish(lambda t: relay._finish_without_report({**t, "game_finish_triggered": True}, 9, "9")), [])
+        # unless the other one has left
+        self.assertEqual(finish(lambda t: relay._finish_without_report(t, winner=2)),
+                         [(0, 9, "7", False, {}), (2, 9, "8", True, {})])
+        self.assertEqual(finish(lambda t: relay._finish_without_report({**t, "game_finish_triggered": True})), [])
 
     def test_draw_between_two_people(self):
         self.assertEqual([relay.match_winners(w) for w in (1, 2, 3)], [(True, False), (False, True), (False, False)])
@@ -1182,6 +1239,174 @@ class Broker(unittest.TestCase):
                              "accomplishment_activated"])
         self.assertEqual(p["accomplishment_activated"]["currencies_added"], 1)
         self.assertTrue(all(n["context"]["type"] == "challenge_x" and "game_id" not in n["context"] for n in out))
+
+
+class GameClient:
+    """As much of the game's network code as the relay sees: it numbers its messages, repeats
+    them when asked to, and rejects old numbers."""
+    def __init__(self, user_id, key):
+        self.user_id, self.key = user_id, key
+        self.sent, self.last, self.history, self.got = 0, 0, [], []
+
+    async def connect(self, port):
+        self.ws = await websockets.connect(f"ws://127.0.0.1:{port}")
+        await self.send(0xff, relay.CMD_PLAYER_AUTHENTICATES, relay.write_string(str(self.user_id))
+                        + struct.pack("<Q", self.user_id) + relay.write_string(self.key))
+        self.reading = asyncio.ensure_future(self.read(self.ws))
+        return self
+
+    async def send(self, kind, command, payload, lost=False):
+        self.sent += 1
+        msg = bytes([kind, command, 2, 0]) + struct.pack("<I", self.sent) + payload
+        self.history.append(msg)
+        if not lost:
+            await self.ws.send(msg)
+
+    async def say(self, text, lost=False):
+        await self.send(0, 1, text.encode(), lost)
+
+    async def read(self, ws):
+        try:
+            async for msg in ws:
+                number, payload = struct.unpack_from("<I", msg, 4)[0], msg[8:]
+                if number <= self.last:
+                    self.got.append("REJECTED")
+                    continue
+                self.last = number
+                if msg[0] == 0:
+                    self.got.append(payload.decode())
+                elif msg[1] == relay.CMD_SETUP_PLAYERS:
+                    self.got.append(("players", payload[0], struct.unpack_from("<Q", payload, 12)[0], struct.unpack_from("<Q", payload, 24)[0]))
+                elif msg[1] == relay.CMD_BROADCAST_EVENT:
+                    self.got.append(("event",) + struct.unpack("<hih", payload))
+                elif msg[1] == relay.CMD_GAME_FINISHED:
+                    self.got.append("finished")
+                elif msg[1] == relay.CMD_CONFIRM_RECEIVED and payload[4]:
+                    for old in self.history:
+                        if struct.unpack_from("<I", old, 4)[0] > struct.unpack_from("<I", payload)[0]:
+                            await ws.send(old)
+        except websockets.exceptions.ConnectionClosed:
+            pass
+        self.got.append("closed")
+
+    async def wait(self, *expected):
+        """The next messages are these."""
+        for _ in range(300):
+            if len(self.got) >= len(expected):
+                break
+            await asyncio.sleep(0.01)
+        got, self.got = self.got[:len(expected)], self.got[len(expected):]
+        assert got == list(expected), (got, "instead of", expected)
+
+
+class Relay(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.told = []
+        for name, value in (("RECONNECT_SECONDS", 0.6), ("PARTNER_SECONDS", 0.6),
+                            ("trigger_broker_profile_progress", lambda *a: self.told.append(a[2:4]))):
+            patch = unittest.mock.patch.object(relay, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.server = await relay.serve(relay.handler, "127.0.0.1", 0, ping_interval=None)
+        self.port = self.server.sockets[0].getsockname()[1]
+
+    async def asyncTearDown(self):
+        self.server.close()
+
+    async def until(self, true):
+        for _ in range(300):
+            if true():
+                return
+            await asyncio.sleep(0.01)
+        self.fail("waited in vain")
+
+    async def pair(self, a=1, b=2):
+        keys = server.access_keys(a, b)
+        one, two = await GameClient(a, keys[0]).connect(self.port), await GameClient(b, keys[1]).connect(self.port)
+        await one.wait(("players", 1, a, b))
+        await two.wait(("players", 2, a, b))
+        return one, two
+
+    async def test_two_matches_at_once(self):
+        (a1, a2), (b1, b2) = server.access_keys(1, 2), server.access_keys(3, 4)
+        clients = [await GameClient(*c).connect(self.port) for c in ((1, a1), (3, b1), (4, b2), (2, a2))]
+        await asyncio.gather(clients[0].wait(("players", 1, 1, 2)), clients[3].wait(("players", 2, 1, 2)),
+                             clients[1].wait(("players", 1, 3, 4)), clients[2].wait(("players", 2, 3, 4)))
+        await clients[0].say("hello")
+        await clients[3].wait("hello")
+        self.assertEqual([c.got for c in clients], [[], [], [], []])
+        for c in clients:
+            await c.ws.close()
+
+    async def test_a_break(self):
+        one, two = await self.pair()
+        await one.say("1")
+        await two.wait("1")
+        await two.say("arrived")
+        await one.wait("arrived")
+        two.ws.transport.abort()
+        await one.wait(("event", 8, 2, 2))            # opponent reconnecting
+        await one.say("2")
+        await one.say("3")
+        await two.say("lost", lost=True)
+        await two.wait("closed")
+        await two.connect(self.port)
+        await one.wait(("event", 7, 2, 1), "lost")
+        await two.say("4")
+        await one.wait("4")
+        await one.say("5")
+        await self.until(lambda: "5" in two.got)
+        self.assertEqual([m for m in two.got if m != "REJECTED"], ["2", "3", "5"])
+        # the new connection can come before the old one is known to be dead
+        await one.connect(self.port)
+        await one.say("6")
+        await self.until(lambda: two.got[-1] == "6")
+        self.assertEqual(self.told, [])
+        for c in (one, two):
+            await c.ws.close()
+
+    async def test_a_quiet_moment(self):
+        """The game numbers its pings like its messages; the answers must not run ahead."""
+        one, two = await self.pair()
+        for _ in range(50):
+            one.sent += 1
+            await one.ws.send(bytes([0xff, relay.FRAME_PING, 0, 0xff]) + struct.pack("<I", one.sent))
+        await one.say("are you still there?")
+        await two.wait("are you still there?")
+        await two.say("yes")
+        await one.wait("yes")
+        for c in (one, two):
+            await c.ws.close()
+
+    async def test_leaving_for_good(self):
+        for goodbye in (False, True):
+            self.told.clear()
+            one, two = await self.pair()
+            if goodbye:
+                await one.ws.close()
+                await two.wait(("event", 11, 1, 0))
+            else:
+                one.ws.transport.abort()
+                await two.wait(("event", 8, 1, 2), ("event", 11, 1, 0))
+            # the mod of who stayed reports the result; nobody else has to
+            await two.send(0, relay.CMD_RELAY_CROWNS, b"\0" + '{"p1":1,"p2":0,"winner":2,"game_id":0}'.encode("utf-16-le"))
+            await two.wait("finished")
+            await self.until(lambda: len(self.told) == 2)
+            self.assertEqual(self.told, [("1", False), ("2", True)])
+            await two.ws.close()
+            await self.until(lambda: not relay._matches)
+
+    async def test_nobody_waits_for_a_player_who_cancelled(self):
+        keys = server.access_keys(1, 2)
+        for close in (lambda ws: ws.close(), lambda ws: asyncio.sleep(0, ws.transport.abort()), lambda ws: asyncio.sleep(0.7)):
+            one = await GameClient(1, keys[0]).connect(self.port)
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(relay._matches), 1)
+            await close(one.ws)
+            await one.wait("closed")
+            await self.until(lambda: not relay._matches)
+        for c in await self.pair():
+            await c.ws.close()
 
 
 if __name__ == "__main__":

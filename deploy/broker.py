@@ -73,7 +73,8 @@ def push_good_game_notifications(payload, target_user_id=None):
             "type":    "currencies_added",
             "context": {"game_id": game_id, "tag": "good_game_rewards"},
             "payload": {
-                "currencies_added": [{"id": 1, "amount_added": 5, "amount_total": 0}]
+                "currencies_added": [{"id": 1, "amount_added": 5,
+                                      "amount_total": (payload.get("currency_totals") or {}).get("1", 0)}]
             },
         },
         # 3) good_game with sender info

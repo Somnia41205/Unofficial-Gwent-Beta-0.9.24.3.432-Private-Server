@@ -15,6 +15,7 @@ Both clients connect here. The relay:
 7. Intercepts PlayerTimeReq (CommandID=0x05) from each client and replies with
    CurrentTimeRes (CommandID=0x06) directly — not forwarded to the peer
 8. Sends ConfirmReceivedMessages ACKs for all received game messages
+9. Takes a player back whose connection broke, see Player
 
 RedBundle wire format: [TypeID][CommandID][Target][TargetPlayerID][BundleID LE32][Payload...]
   TypeID=0xff for all internal commands
@@ -40,6 +41,7 @@ BroadcastEvent payload: short  EventType            (2 bytes)
                         short  Status               (2 bytes)
 """
 import asyncio
+import collections
 import http.client
 import json
 import logging
@@ -115,6 +117,8 @@ LOBBY_EVENT_LOBBY_INITIALIZED         = 2
 LOBBY_EVENT_LOBBY_ENTERED_BY_OTHER    = 7
 LOBBY_EVENT_LOBBY_LEFT_BY_OTHER       = 8
 LOBBY_EVENT_PLAYER_READY              = 9
+LOBBY_EVENT_PLAYER_DISCONNECTED       = 11
+STATUS_RECONNECTED, STATUS_WILL_RECONNECT = 1, 2   # LobbyEventArgs.StatusCode
 
 # ── EActionID enum (for payload decoding) ────────────────────────────────────
 ACTION_NAMES = {
@@ -669,8 +673,6 @@ def build_current_time_res(request_send_time: float, request_receive_time: float
     return build_red_bundle(CMD_CURRENT_TIME_RES, payload, bundle_id=bundle_id)
 
 
-# ── Shared pairing state ────────────────────────────────────────────────────
-
 def build_game_finished(game_service_id: str, bundle_id: int, is_server_error: bool = False) -> bytes:
     """Build a GameFinished (CommandID=0x03) bundle.
 
@@ -685,9 +687,108 @@ def build_game_finished(game_service_id: str, bundle_id: int, is_server_error: b
     payload = write_string(game_service_id) + bytes([1 if is_server_error else 0])
     return build_red_bundle(CMD_GAME_FINISHED, payload, bundle_id=bundle_id)
 
-_pending_ws    = None
-_pending_event = None
-_lock = asyncio.Lock()
+
+# ── The two players of a match ──────────────────────────────────────────────
+JOIN_SECONDS      = 30   # until a new connection says who it is
+PARTNER_SECONDS   = 90   # until the other player of the match has to be here
+SILENCE_SECONDS   = 30   # without a sign of life (the game pings every 2.5 s) a connection is dead
+RECONNECT_SECONDS = 50   # for coming back, per player and match, like the original
+
+_matches = {}            # { match: {"players": [Player, ...], "full": Event} }
+
+
+def match_key(access_key):
+    """(user ID, match) from server.py's "host-key-<user ID>-<match>"."""
+    user_id, _, match = (access_key or "").split("-key-", 1)[-1].partition("-")
+    return int(user_id) if user_id.isdigit() else 0, match
+
+
+class Player:
+    """One side of a match. When its connection breaks, the game calls again by itself for
+    up to 51 seconds, and then both sides repeat what the other one has not confirmed. So
+    the rest of the relay only sees a pause.
+
+    The game rejects a message with a lower number than the last one, so they are numbered
+    here, at the moment they are sent. That includes the answers to its pings: with the
+    number of the ping they would run ahead in quiet moments, and the game would reject what
+    comes after them."""
+    NOT_REPEATED = (FRAME_PONG, CMD_CURRENT_TIME_RES, CMD_CONFIRM_RECEIVED)
+
+    def __init__(self, ws, user_id):
+        self.ws, self.user_id = ws, user_id
+        self.slot, self.other, self.tracker = 0, None, {}
+        self.sent = 0                             # number of the last message to the player
+        self.unconfirmed = collections.deque()    # (number, message)
+        self.received, self.last = set(), 0       # numbers of the messages from the player
+        self.sending, self.returned = asyncio.Lock(), asyncio.Event()
+        self.seconds_left, self.gone = RECONNECT_SECONDS, False
+
+    async def send(self, msg):
+        async with self.sending:
+            await self._send(msg)
+
+    async def _send(self, msg):
+        self.sent += 1
+        msg = rewrite_bundle_id(msg, self.sent)
+        if msg[0] != TYPE_INTERNAL or msg[1] not in self.NOT_REPEATED:
+            self.unconfirmed.append((self.sent, msg))
+        try:
+            await self.ws.send(msg)
+        except websockets.exceptions.ConnectionClosed:
+            pass    # repeated when the player is back
+
+    async def event(self, event_type, slot, status=0):
+        await self.send(build_broadcast_event(event_type, 0, slot, status))
+
+    def confirmed(self, number):
+        while self.unconfirmed and self.unconfirmed[0][0] <= number:
+            self.unconfirmed.popleft()
+
+    async def __aiter__(self):
+        """The player's messages, until they have left for good."""
+        while True:
+            ws = self.ws
+            try:
+                while True:
+                    yield await asyncio.wait_for(ws.recv(), SILENCE_SECONDS)
+            except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
+                ws.transport.abort()
+            if self.ws is ws and not await self._wait_for_return():
+                return
+
+    async def _wait_for_return(self):
+        playing = lambda: not self.tracker.get('game_finish_triggered')
+        started = time.monotonic()
+        self.returned.clear()
+        # 1006: broken. Everything else is a goodbye, then the game does not call again.
+        if self.ws.close_code in (None, 1006) and not self.other.gone:
+            log.info("P%d lost the connection, %d s to come back", self.slot, self.seconds_left)
+            if playing():
+                await self.other.event(LOBBY_EVENT_LOBBY_LEFT_BY_OTHER, self.slot, STATUS_WILL_RECONNECT)
+            try:
+                await asyncio.wait_for(self.returned.wait(), self.seconds_left)
+                self.seconds_left -= time.monotonic() - started
+                return True
+            except asyncio.TimeoutError:
+                pass
+        self.gone = True
+        log.info("P%d has left", self.slot)
+        if playing() and not self.other.gone:
+            await self.other.event(LOBBY_EVENT_PLAYER_DISCONNECTED, self.slot)
+            asyncio.ensure_future(_finish_without_report(self.tracker, winner=self.other.slot))
+        return False
+
+    async def come_back(self, ws):
+        self.ws.transport.abort()    # it may not know yet that it is dead
+        async with self.sending:
+            self.ws = ws
+            for _, msg in self.unconfirmed:
+                await ws.send(msg)
+            await self._send(build_confirm_received(self.last, 0, should_send_unreceived=True))
+        self.returned.set()
+        log.info("P%d is back, repeated %d messages", self.slot, len(self.unconfirmed))
+        if not self.tracker.get('game_finish_triggered'):
+            await self.other.event(LOBBY_EVENT_LOBBY_ENTERED_BY_OTHER, self.slot, STATUS_RECONNECTED)
 
 
 async def recv_join(ws, label) -> bytes:
@@ -696,8 +797,6 @@ async def recv_join(ws, label) -> bytes:
         if not isinstance(msg, bytes):
             continue
         if is_ping(msg):
-            seq = get_seq(msg)
-            log.info("%s ping seq=%d (before pair) → pong", label, seq)
             await ws.send(make_pong(msg))
             continue
         if is_join(msg):
@@ -762,18 +861,23 @@ def _reports(crowns):
             for slot in (1, 2)]
 
 
-async def _finish_without_report(init_tracker, game_id, game_id_str):
-    """The match is over; give the mod's report two seconds. Without it nobody knows who
+async def _finish_without_report(init_tracker, winner=0):
+    """The match is over; give the mod's report some time. Without it nobody knows who
     won, so it is a draw: both players get past the outcome screen and nobody is paid
-    for a win that wasn't one."""
-    await asyncio.sleep(2.0)
+    for a win that wasn't one. Unless the other player has left: then winner is the slot
+    of who stayed."""
+    game_id = init_tracker.get('game_id', 0)
+    game_id_str = str(game_id)
+    await asyncio.sleep(10.0 if winner else 2.0)
     async with init_tracker['lock']:
         if init_tracker.get('game_finish_triggered'):
             log.info("Fallback skipped: CrownsReport already handled game_id=%s", game_id_str)
             return
         init_tracker['game_finish_triggered'] = True
-    log.warning("CrownsReport not received; counting the match as a draw game_id=%s", game_id_str)
-    await _fire_game_finish_from_crowns(init_tracker, game_id, game_id_str, 2, False, 2, False, {}, {})
+    log.warning("CrownsReport not received; winner: %s game_id=%s", winner or "nobody, a draw", game_id_str)
+    crowns = {0: (2, 2), 1: (2, 0), 2: (0, 2)}[winner]
+    await _fire_game_finish_from_crowns(init_tracker, game_id, game_id_str,
+                                        crowns[0], winner == 1, crowns[1], winner == 2, {}, {})
 
 
 async def _fire_game_finish_from_crowns(init_tracker, game_id, game_id_str,
@@ -787,28 +891,9 @@ async def _fire_game_finish_from_crowns(init_tracker, game_id, game_id_str,
     Slot P1 maps to service_id_1, slot P2 maps to service_id_2.
     """
     await asyncio.sleep(0.5)  # let the last game action reach both clients first
-    ws1_ = init_tracker['ws1']
-    ws2_ = init_tracker['ws2']
-    ctr1_ = init_tracker['ctr1']
-    ctr2_ = init_tracker['ctr2']
-    async with ctr1_['lock']:
-        ctr1_['val'] += 1
-        bid1 = ctr1_['val']
-    async with ctr2_['lock']:
-        ctr2_['val'] += 1
-        bid2 = ctr2_['val']
-    gf1 = build_game_finished(game_id_str, bid1)
-    gf2 = build_game_finished(game_id_str, bid2)
-    try:
-        await ws1_.send(gf1)
-        log.info("GameFinished -> C1 bundleId=%d game_id=%s", bid1, game_id_str)
-    except Exception as e:
-        log.warning("GameFinished send to C1 failed: %s", e)
-    try:
-        await ws2_.send(gf2)
-        log.info("GameFinished -> C2 bundleId=%d game_id=%s", bid2, game_id_str)
-    except Exception as e:
-        log.warning("GameFinished send to C2 failed: %s", e)
+    for player in init_tracker['players']:
+        await player.send(build_game_finished(game_id_str, 0))
+    log.info("GameFinished -> both, game_id=%s", game_id_str)
     _loop = asyncio.get_event_loop()
     sid1 = str(init_tracker.get('service_id_1', ''))
     sid2 = str(init_tracker.get('service_id_2', ''))
@@ -819,35 +904,37 @@ async def _fire_game_finish_from_crowns(init_tracker, game_id, game_id_str,
         None, trigger_broker_profile_progress, p2c, game_id, sid2, p2_won, p2_report)
 
 
-async def pipe(src, dst, label, dst_ctr: dict, src_ctr: dict, init_tracker: dict,
-               src_player_id: int):
+async def pipe(src, dst, init_tracker: dict):
     """
-    Relay src→dst, intercepting:
+    Relay src→dst (both Player), intercepting:
       - App-level pings (ff15)     → pong back to src
       - PlayerTimeReq (ff05)       → reply with CurrentTimeRes to src
-      - ConfirmReceivedMessages    → log and drop (no forwarding)
+      - ConfirmReceivedMessages    → forget what src has confirmed (no forwarding)
       - PlayerInitialized (ff02)   → track; when both received, trigger lobby init sequence
       - TargetPlayer msgs for src  → drop (authority applied locally)
-      - Everything else            → rewrite BundleID, stamp sender, forward to dst
+      - Everything else            → stamp sender, forward to dst
       After each forwarded/dropped data message, send ConfirmReceivedMessages ACK to src.
-
-    dst_ctr / src_ctr: {'val': int, 'lock': asyncio.Lock()}
-      Each destination has ONE counter shared across all concurrent writers.
-      dst_ctr is used when forwarding to dst; src_ctr is used when sending ACKs to src.
-    src_player_id: the PlayerID assigned to the src client (1 or 2)
     """
+    src_player_id = src.slot
+    label = "C%d->C%d" % (src.slot, dst.slot)
     msg_count = 0
-    last_received_from_src = 0  # track highest bundleId received from src for ACKs
     try:
         async for msg in src:
-            if not isinstance(msg, bytes):
-                await dst.send(msg)
+            if not isinstance(msg, bytes) or len(msg) < 8:
                 continue
 
             if is_ping(msg):
-                seq = get_seq(msg)
-                log.info("%s ping seq=%d → pong", label, seq)
                 await src.send(make_pong(msg))
+                continue
+
+            number = struct.unpack_from("<I", msg, 4)[0]
+            if number in src.received:
+                continue    # repeated after a break, but it had arrived
+            src.received.add(number)
+            src.last = max(src.last, number)
+
+            if is_join(msg):
+                pass    # repeated after a break
 
             elif is_player_initialized(msg):
                 log.info("%s PlayerInitialized intercepted (%d bytes) [%s]",
@@ -896,7 +983,7 @@ async def pipe(src, dst, label, dst_ctr: dict, src_ctr: dict, init_tracker: dict
                         deck_json = None
                         # Fetch from server.py API using player's serviceId
                         deck_json = await asyncio.get_event_loop().run_in_executor(
-                            None, fetch_battle_deck_from_server, p_sid)
+                            None, fetch_battle_deck_from_server, src.user_id)
                         if deck_json:
                             log.info("%s Fetched Deck from server API for serviceId=%d (%d bytes)",
                                      label, p_sid, len(deck_json))
@@ -927,7 +1014,6 @@ async def pipe(src, dst, label, dst_ctr: dict, src_ctr: dict, init_tracker: dict
                             p_params["Deck"] = deck_json
                     async with init_tracker['lock']:
                         init_tracker[f'name_{src_player_id}'] = p_name
-                        init_tracker[f'service_id_{src_player_id}'] = p_sid
                         init_tracker[f'params_{src_player_id}'] = p_params
                 else:
                     log.warning("%s Failed to parse PlayerInitialized params", label)
@@ -952,24 +1038,12 @@ async def pipe(src, dst, label, dst_ctr: dict, src_ctr: dict, init_tracker: dict
 
             elif is_time_req(msg):
                 # Reply with CurrentTimeRes instead of silently dropping
-                incoming_bundle_id = struct.unpack_from("<I", msg, 4)[0]
                 send_time = struct.unpack_from("<d", msg, 8)[0]
                 now = time.time()
-                async with src_ctr['lock']:
-                    src_ctr['val'] += 1
-                    reply_bid = src_ctr['val']
-                time_res = build_current_time_res(send_time, now, now, reply_bid)
-                log.info("%s TimeReq sendTime=%.3f → CurrentTimeRes bundleId=%d",
-                         label, send_time, reply_bid)
-                await src.send(time_res)
+                await src.send(build_current_time_res(send_time, now, now, 0))
 
             elif is_confirm_received(msg):
-                # Client ACKing our messages — just log it
-                if len(msg) >= 13:
-                    acked_bid = struct.unpack_from("<I", msg, 8)[0]
-                    should_resend = msg[12] if len(msg) > 12 else 0
-                    log.debug("%s ConfirmReceived lastBundleId=%d shouldResend=%d",
-                             label, acked_bid, should_resend)
+                src.confirmed(struct.unpack_from("<I", msg, 8)[0])
 
             else:
                 # Route based on Target and TargetPlayerID fields.
@@ -978,15 +1052,10 @@ async def pipe(src, dst, label, dst_ctr: dict, src_ctr: dict, init_tracker: dict
                 cmd_id = msg[1] if len(msg) > 1 else 0
                 target = msg[2] if len(msg) > 2 else 0
                 target_player = msg[3] if len(msg) > 3 else 0
-                incoming_bundle_id = struct.unpack_from("<I", msg, 4)[0]
-
-                # Track highest received bundleId for ACKs
-                if incoming_bundle_id > last_received_from_src:
-                    last_received_from_src = incoming_bundle_id
 
                 # Decode game action payload for logging
                 action_info = ""
-                if type_id == TYPE_GAME and len(msg) > 8:
+                if log.isEnabledFor(logging.DEBUG) and type_id == TYPE_GAME and len(msg) > 8:
                     action_info = " | " + decode_game_action_summary(msg[8:])
 
                 # ── Crown report from the authority client (CommandID=0xF2) ──
@@ -1038,26 +1107,20 @@ async def pipe(src, dst, label, dst_ctr: dict, src_ctr: dict, init_tracker: dict
                     # Authority sends this action addressed to itself (P1-targeted from C1).
                     # Already applied locally — drop it.
                     msg_count += 1
-                    log.info("%s DROP self-targeted msg#%d: %d bytes target=%d targetPlayer=%d "
+                    log.debug("%s DROP self-targeted msg#%d: %d bytes target=%d targetPlayer=%d "
                              "bundleId=%d type=0x%02x cmd=0x%02x%s",
                              label, msg_count, len(msg), target, target_player,
-                             incoming_bundle_id, type_id, cmd_id, action_info)
+                             number, type_id, cmd_id, action_info)
                 else:
-                    # Forward to dst, rewriting bundleId and stamping src_player_id
-                    async with dst_ctr['lock']:
-                        dst_ctr['val'] += 1
-                        new_id = dst_ctr['val']
+                    # Forward to dst, stamping src_player_id
                     msg_count += 1
                     buf = bytearray(msg)
-                    struct.pack_into("<I", buf, 4, new_id)  # rewrite bundleId
                     buf[3] = src_player_id & 0xff           # stamp sender PlayerID
-                    rewritten = bytes(buf)
-                    log.info("%s FWD msg#%d: %d bytes target=%d targetPlayer=%d→%d "
-                             "bundleId=%d→%d type=0x%02x cmd=0x%02x%s",
-                             label, msg_count, len(msg), target, target_player,
-                             src_player_id, incoming_bundle_id, new_id,
-                             type_id, cmd_id, action_info)
-                    await dst.send(rewritten)
+                    log.debug("%s FWD msg#%d: %d bytes target=%d targetPlayer=%d "
+                              "bundleId=%d type=0x%02x cmd=0x%02x%s",
+                              label, msg_count, len(msg), target, target_player,
+                              number, type_id, cmd_id, action_info)
+                    await dst.send(bytes(buf))
 
                     # Track rounds completed via SwitchGameState(10) to RoundEnd(256).
                     # The authority sends ALL game actions so src_player_id is always 1;
@@ -1102,28 +1165,17 @@ async def pipe(src, dst, label, dst_ctr: dict, src_ctr: dict, init_tracker: dict
                                     else:
                                         do_schedule = False
                                 if do_schedule:
-                                    game_id     = init_tracker.get('game_id', 0)
-                                    game_id_str = str(game_id)
                                     log.info("%s PassRound->Results detected; scheduling fallback "
-                                             "(awaiting CrownsReport) game_id=%s", label, game_id_str)
-                                    asyncio.ensure_future(_finish_without_report(
-                                        init_tracker, game_id, game_id_str))
+                                             "(awaiting CrownsReport)", label)
+                                    asyncio.ensure_future(_finish_without_report(init_tracker))
                         except (ValueError, IndexError, UnicodeDecodeError):
                             pass
 
                 # Send ConfirmReceivedMessages ACK back to src for every data message.
                 # This prevents the client's ShouldResend=true logic from retransmitting
                 # unACK'd game actions, which would cause duplicate processing or floods.
-                async with src_ctr['lock']:
-                    src_ctr['val'] += 1
-                    ack_bid = src_ctr['val']
-                ack_msg = build_confirm_received(last_received_from_src, ack_bid)
-                await src.send(ack_msg)
-                log.debug("%s ACK → lastReceived=%d ackBundleId=%d",
-                          label, last_received_from_src, ack_bid)
-
-    except websockets.exceptions.ConnectionClosed as e:
-        log.info("%s closed after %d msgs (%s)", label, msg_count, e)
+                await src.send(build_confirm_received(src.last, 0))
+        log.info("%s closed after %d msgs", label, msg_count)
     except Exception as e:
         log.error("%s error: %s: %s", label, type(e).__name__, e)
 
@@ -1142,13 +1194,7 @@ async def _send_lobby_init_sequence(tracker: dict):
     LobbyInitialized lambda can load game.Settings.P1/P2.Deck from the in-process
     DeckCache without touching %TEMP% files.
 
-    Uses locked counters so bundleIds are contiguous with any concurrent forwarded messages.
     """
-    ws1  = tracker['ws1']
-    ws2  = tracker['ws2']
-    ctr1 = tracker['ctr1']  # dict with 'val' and 'lock'
-    ctr2 = tracker['ctr2']
-
     # Grab the deck JSON collected from each player's PlayerInitialized params.
     # These were injected by the relay's pipe() handler: if the client didn't
     # include a Deck param (GOG path), the relay injected it from data.json.
@@ -1183,262 +1229,92 @@ async def _send_lobby_init_sequence(tracker: dict):
     )
 
     # ── Send sequence to each client ──────────────────────────────────────────
-    for ws, ctr, label, own_slot, opp_slot, own_deck, opp_deck, own_info, opp_info in [
-        (ws1, ctr1, "C1", 1, 2, deck1_json, deck2_json, info1_json, info2_json),  # C1=P1
-        (ws2, ctr2, "C2", 2, 1, deck2_json, deck1_json, info2_json, info1_json),  # C2=P2
-    ]:
-        # 1. PlayerReady — sets State = Online
-        async with ctr['lock']:
-            ctr['val'] += 1
-            bid = ctr['val']
-        ready_msg = build_broadcast_event(LOBBY_EVENT_PLAYER_READY, bundle_id=bid)
-        log.info("Sending BroadcastEvent(PlayerReady=9) to %s bundleId=%d", label, bid)
-        try:
-            await ws.send(ready_msg)
-        except Exception as e:
-            log.warning("Failed to send PlayerReady to %s: %s", label, e)
-
-        # 2. LobbyEnteredByOtherClient — pops any reconnect logic pause on authority.
-        # The real GOG server sends this when the other player joins the lobby.
-        async with ctr['lock']:
-            ctr['val'] += 1
-            bid = ctr['val']
-        entered_msg = build_broadcast_event(LOBBY_EVENT_LOBBY_ENTERED_BY_OTHER, bundle_id=bid)
-        log.info("Sending BroadcastEvent(LobbyEnteredByOtherClient=7) to %s bundleId=%d", label, bid)
-        try:
-            await ws.send(entered_msg)
-        except Exception as e:
-            log.warning("Failed to send LobbyEnteredByOtherClient to %s: %s", label, e)
-
-        # 3. DeckPush — send OWN deck (slot = own_slot) to this client.
-        #    The mod's DeckCache.P1DeckJson / P2DeckJson will be set accordingly.
-        #    This is belt-and-suspenders: the OnStartMatchmaking patch already
-        #    cached the local deck; this ensures cross-network clients also have it.
-        if own_deck:
-            async with ctr['lock']:
-                ctr['val'] += 1
-                bid = ctr['val']
-            deck_push = build_deck_push(own_slot, own_deck, bid)
-            log.info("Sending DeckPush(slot=%d) OWN to %s bundleId=%d (%d bytes json)",
-                     own_slot, label, bid, len(own_deck))
-            try:
-                await ws.send(deck_push)
-            except Exception as e:
-                log.warning("Failed to send own DeckPush to %s: %s", label, e)
-        else:
-            log.warning("Skipping own DeckPush to %s: no deck available for slot %d", label, own_slot)
-
-        # 4. DeckPush — send OPPONENT deck (slot = opp_slot) to this client.
-        #    This is the core of the cross-network fix: each client receives the
-        #    other player's deck from the relay so it can populate game.Settings.P2.Deck
-        #    (from C1's perspective) or game.Settings.P1.Deck (from C2's perspective).
-        if opp_deck:
-            async with ctr['lock']:
-                ctr['val'] += 1
-                bid = ctr['val']
-            deck_push = build_deck_push(opp_slot, opp_deck, bid)
-            log.info("Sending DeckPush(slot=%d) OPPONENT to %s bundleId=%d (%d bytes json)",
-                     opp_slot, label, bid, len(opp_deck))
-            try:
-                await ws.send(deck_push)
-            except Exception as e:
-                log.warning("Failed to send opponent DeckPush to %s: %s", label, e)
-        else:
-            log.warning("Skipping opponent DeckPush to %s: no deck available for slot %d", label, opp_slot)
-
-        # 5. InfoPush — send OWN PlayerInfo (slot = own_slot) to this client.
-        if own_info:
-            async with ctr['lock']:
-                ctr['val'] += 1
-                bid = ctr['val']
-            info_push = build_info_push(own_slot, own_info, bid)
-            log.info("Sending InfoPush(slot=%d) OWN to %s bundleId=%d (%d bytes json)",
-                     own_slot, label, bid, len(own_info))
-            try:
-                await ws.send(info_push)
-            except Exception as e:
-                log.warning("Failed to send own InfoPush to %s: %s", label, e)
-        else:
-            log.warning("Skipping own InfoPush to %s: no PlayerInfo for slot %d", label, own_slot)
-
-        # 6. InfoPush — send OPPONENT PlayerInfo (slot = opp_slot) to this client.
-        if opp_info:
-            async with ctr['lock']:
-                ctr['val'] += 1
-                bid = ctr['val']
-            info_push = build_info_push(opp_slot, opp_info, bid)
-            log.info("Sending InfoPush(slot=%d) OPPONENT to %s bundleId=%d (%d bytes json)",
-                     opp_slot, label, bid, len(opp_info))
-            try:
-                await ws.send(info_push)
-            except Exception as e:
-                log.warning("Failed to send opponent InfoPush to %s: %s", label, e)
-        else:
-            log.warning("Skipping opponent InfoPush to %s: no PlayerInfo for slot %d", label, opp_slot)
-
-        # 8. LobbyInitialized — triggers game launch.
-        #    Sent last so DeckCache and PlayerInfoCache are fully populated before
-        #    the LobbyInitialized lambda runs.
-        async with ctr['lock']:
-            ctr['val'] += 1
-            bid = ctr['val']
-        init_msg = build_broadcast_event(LOBBY_EVENT_LOBBY_INITIALIZED, bundle_id=bid)
-        log.info("Sending BroadcastEvent(LobbyInitialized=2) to %s bundleId=%d", label, bid)
-        try:
-            await ws.send(init_msg)
-        except Exception as e:
-            log.warning("Failed to send LobbyInitialized to %s: %s", label, e)
+    decks, infos = {1: deck1_json, 2: deck2_json}, {1: info1_json, 2: info2_json}
+    for player in tracker['players']:
+        # Sets State = Online
+        await player.event(LOBBY_EVENT_PLAYER_READY, 0)
+        # Pops any reconnect logic pause on the authority. The real server sent this when
+        # the other player joined the lobby.
+        await player.event(LOBBY_EVENT_LOBBY_ENTERED_BY_OTHER, 0)
+        # Both decks and both PlayerInfos, the player's own ones first.
+        for slot in (player.slot, player.other.slot):
+            if decks[slot]:
+                await player.send(build_deck_push(slot, decks[slot], 0))
+        for slot in (player.slot, player.other.slot):
+            if infos[slot]:
+                await player.send(build_info_push(slot, infos[slot], 0))
+        # Triggers the game launch. Last, so that the mod has the decks and infos by then.
+        await player.event(LOBBY_EVENT_LOBBY_INITIALIZED, 0)
+        log.info("Lobby init sequence -> C%d", player.slot)
 
 
 async def handler(ws):
-    global _pending_ws, _pending_event
-
-    log.info("Client connected from %s", ws.remote_address)
-
-    async with _lock:
-        if _pending_ws is None:
-            _pending_ws    = ws
-            _pending_event = asyncio.Event()
-            my_event       = _pending_event
-            am_first       = True
-            log.info("First client — waiting for partner")
-        else:
-            partner        = _pending_ws
-            partner_event  = _pending_event
-            _pending_ws    = None
-            _pending_event = None
-            am_first       = False
-            log.info("Second client — pairing now")
-
-    if am_first:
-        try:
-            await my_event.wait()
-        except Exception:
-            async with _lock:
-                if _pending_ws is ws:
-                    _pending_ws = None
-                    _pending_event = None
-            return
-        try:
-            await ws.wait_closed()
-        except Exception:
-            pass
-        log.info("First client disconnected")
-        return
-
-    # ── Second client — we orchestrate the session ──────────────────────────
-    ws1 = partner   # first to connect  (will be Player 1 / host)
-    ws2 = ws        # second to connect (will be Player 2 / client)
-
-    partner_event.set()
-
-    # ── Step 1: collect both join messages ──────────────────────────────────
-    log.info("Collecting join messages from both clients...")
+    """A new connection: the first or second player of a match, or one who is back. Who
+    belongs together is in the key that server.py gave each player."""
     try:
-        join1_task = asyncio.create_task(recv_join(ws1, "C1"))
-        join2_task = asyncio.create_task(recv_join(ws2, "C2"))
-        join1, join2 = await asyncio.gather(join1_task, join2_task)
-    except Exception as e:
-        log.error("Failed to receive joins: %s", e)
+        parsed = parse_player_authenticates(await asyncio.wait_for(recv_join(ws, "new client"), JOIN_SECONDS) or b"")
+    except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
+        parsed = None
+    if not parsed:
+        log.warning("A client connected without saying who it is")
         return
+    user_id, key = match_key(parsed[2])
+    user_id = user_id or parsed[1]
+    match = _matches.get(key)
+    player = next((p for p in match["players"] if p.user_id == user_id), None) if match else None
+    log.info("%d connected for match %s", user_id, key)
 
-    # ── Step 2: parse ServiceIds ────────────────────────────────────────────
-    parsed1 = parse_player_authenticates(join1)
-    parsed2 = parse_player_authenticates(join2)
+    if match and match["full"].is_set():
+        if player and not player.gone:
+            await player.come_back(ws)
+            await ws.wait_closed()
+        return
+    if not match or player:     # player: reconnected before the other one was there
+        match = _matches[key] = {"players": [Player(ws, user_id)], "full": asyncio.Event()}
+        waiting = [asyncio.ensure_future(w) for w in (match["full"].wait(), ws.wait_closed())]
+        await asyncio.wait(waiting, timeout=PARTNER_SECONDS, return_when=asyncio.FIRST_COMPLETED)
+        for w in waiting:
+            w.cancel()
+        if match["full"].is_set():
+            await ws.wait_closed()     # play() runs with the other player's connection
+        elif _matches.get(key) is match:
+            log.info("Nobody came to match %s", key)
+            del _matches[key]
+        return
+    match["players"].append(Player(ws, user_id))
+    match["full"].set()
+    try:
+        await play(*match["players"])
+    finally:
+        del _matches[key]
 
-    def _sid_from_access_key(access_key):
-        """Extract real user ID from access_key like 'host-key-<uid>' or 'client-key-<uid>'.
-        Only returns a value if the suffix looks like a real GOG user ID (> 1e12).
-        Regular matchmaking uses 'client-key-<ticket_id>' where ticket_id is a small
-        integer — those must NOT override the binary serviceId or XP/broker notifications
-        will target the wrong user."""
-        if access_key and ("-key-" in access_key):
-            try:
-                val = int(access_key.split("-key-", 1)[1])
-                if val > 1_000_000_000_000:  # real GOG user ID, not a ticket ID
-                    return val
-            except ValueError:
-                pass
-        return None
 
-    service_id_1 = parsed1[1] if parsed1 else 1
-    service_id_2 = parsed2[1] if parsed2 else 2
+_last_game_id = 0
 
-    if parsed1:
-        log.info("C1: name=%s serviceId=%d accessKey=%s", parsed1[0], parsed1[1], parsed1[2])
-        # access_key encodes the real user ID — use it when available (friend match
-        # path sends wrong serviceId in the binary PlayerAuthenticates field)
-        sid_from_key1 = _sid_from_access_key(parsed1[2])
-        if sid_from_key1 and sid_from_key1 != service_id_1:
-            log.info("C1: overriding serviceId %d -> %d from accessKey", service_id_1, sid_from_key1)
-            service_id_1 = sid_from_key1
-    else:
-        log.warning("C1: could not parse PlayerAuthenticates, using dummy serviceId=1")
 
-    if parsed2:
-        log.info("C2: name=%s serviceId=%d accessKey=%s", parsed2[0], parsed2[1], parsed2[2])
-        sid_from_key2 = _sid_from_access_key(parsed2[2])
-        if sid_from_key2 and sid_from_key2 != service_id_2:
-            log.info("C2: overriding serviceId %d -> %d from accessKey", service_id_2, sid_from_key2)
-            service_id_2 = sid_from_key2
-    else:
-        log.warning("C2: could not parse PlayerAuthenticates, using dummy serviceId=2")
-
-    # ── Step 3: send SetupPlayers to each client ────────────────────────────
-    # Do NOT write deck fallback files here. The mod's OnStartMatchmaking patch
-    # already wrote the player's chosen deck to gwent_relay_deck_0.json before
-    # connecting to the relay. Writing it here with the stale data.json deck
-    # would overwrite the correct deck and break PlayerInitialized injection.
-    # The correct per-player decks are written in _send_lobby_init_sequence()
-    # after both PlayerInitialized messages arrive.
-
-    # Server-side BundleID counters: start at 1 for SetupPlayers.
-    player_ids = {1: service_id_1, 2: service_id_2}
-
-    payload1 = build_setup_players_payload(1, player_ids, "")
-    payload2 = build_setup_players_payload(2, player_ids, "")
-
-    setup1 = build_red_bundle(command_id=CMD_SETUP_PLAYERS, payload=payload1, bundle_id=1)
-    setup2 = build_red_bundle(command_id=CMD_SETUP_PLAYERS, payload=payload2, bundle_id=1)
-
-    log.info("Sending SetupPlayers to C1 (PlayerID=1): %s", setup1.hex())
-    log.info("Sending SetupPlayers to C2 (PlayerID=2): %s", setup2.hex())
-
-    await ws1.send(setup1)
-    await ws2.send(setup2)
-
-    # BundleID counters for each destination — dict with shared lock so concurrent
-    # pipes (forward from peer + loopback from authority) stay in sequence.
-    # SetupPlayers used bundleId=1, so next relay-originated msg starts at 2.
-    ctr1 = {'val': 1, 'lock': asyncio.Lock()}  # counter for messages TO ws1 (C1/P1)
-    ctr2 = {'val': 1, 'lock': asyncio.Lock()}  # counter for messages TO ws2 (C2/P2)
-
-    # Shared tracker for PlayerInitialized interception and lobby init sequence.
+async def play(player1, player2):
+    """A match, from the first message to the players until both have left. Player 1 is the
+    authority: their game decides."""
+    global _last_game_id
+    _last_game_id = max(int(time.time()), _last_game_id + 1)    # server.py wants a time, and matches must differ
     init_tracker = {
         'count': 0,
-        'ws1': ws1,
-        'ws2': ws2,
-        'ctr1': ctr1,
-        'ctr2': ctr2,
+        'players': (player1, player2),
         'lock': asyncio.Lock(),
-        'game_id': int(time.time()),  # numeric match ID sent as GameServiceID via GameFinished
-        'service_id_1': service_id_1,
-        'service_id_2': service_id_2,
+        'game_id': _last_game_id,  # numeric match ID sent as GameServiceID via GameFinished
+        'service_id_1': player1.user_id,
+        'service_id_2': player2.user_id,
     }
+    for slot, player, other in ((1, player1, player2), (2, player2, player1)):
+        player.slot, player.other, player.tracker = slot, other, init_tracker
+    # Deck fallback files are not written here: the mod has already written the chosen deck,
+    # see _send_lobby_init_sequence().
+    for player in (player1, player2):
+        await player.send(build_red_bundle(command_id=CMD_SETUP_PLAYERS, bundle_id=0, payload=build_setup_players_payload(
+            player.slot, {1: player1.user_id, 2: player2.user_id}, "")))
 
-    # ── Step 4: bidirectional relay ──────────────────────────────────────────
-    # ws1=P1 (authority/Server), ws2=P2 (client).
-    # C1→C2 pipe: forwards P2-targeted msgs to C2 (dst_ctr=ctr2),
-    #             sends ACKs back to C1 (src_ctr=ctr1).
-    # C2→C1 pipe: forwards all msgs to C1 (dst_ctr=ctr1),
-    #             sends ACKs back to C2 (src_ctr=ctr2).
-    log.info("Relay active: C1 <-> C2")
-    await asyncio.gather(
-        pipe(ws1, ws2, "C1→C2", dst_ctr=ctr2, src_ctr=ctr1,
-             init_tracker=init_tracker, src_player_id=1),
-        pipe(ws2, ws1, "C2→C1", dst_ctr=ctr1, src_ctr=ctr2,
-             init_tracker=init_tracker, src_player_id=2),
-    )
+    log.info("Relay active: %d <-> %d", player1.user_id, player2.user_id)
+    await asyncio.gather(pipe(player1, player2, init_tracker), pipe(player2, player1, init_tracker))
     log.info("Relay session ended")
 
     # Both clients disconnected. If a clean game end already fired the reward
@@ -1516,7 +1392,7 @@ async def main():
         log.warning("No deck loaded from data.json -- games will have empty decks")
     async with serve(handler, HOST, PORT, ping_interval=None,
                      process_request=_log_handshake):
-        log.info("Ready -- waiting for two clients")
+        log.info("Ready")
         await asyncio.Future()
 
 

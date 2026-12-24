@@ -1,3 +1,4 @@
+import collections
 import functools
 import itertools
 import json
@@ -266,7 +267,7 @@ def maybe_reset_daily(data):
         data["wins_today"]         = 0
         data["crown_pieces_date"]  = today
 
-_gg_sent_games = set()
+_finished_matches = {}   # { game_id: {user_id: user_id of the opponent} }, for "good game"
 
 # Card pool cache: {rarity: [template_id, ...]}
 _card_pool = None
@@ -819,6 +820,13 @@ def waiting_tickets():
 MM_RANK_RANGE = [(0, 0), (5, 3), (10, 7), (15, 99)]
 
 
+def access_keys(host, client):
+    """What the two players of a match show the relay. The last part is the same for both and
+    different for each match, so that the relay knows who belongs together."""
+    match = "%016x" % random.getrandbits(64)
+    return f"host-key-{host}-{match}", f"client-key-{client}-{match}"
+
+
 def find_opponent(ticket):
     """The best waiting opponent for a ticket, or None: same queue, same game version,
     closest rank, then closest points (Arena: wins), then longest waiting. Who has searched longer
@@ -854,8 +862,8 @@ def pair_if_possible(ticket):
         "endpoint": "ws://{}:{}".format(MM_HOST_IP, MM_GAME_PORT),
         "state": "assigned",
         "game_version": ticket["game_version"],
-        "users": [{"id": str(t["user_id"]), "access_key": f"{role}-key-{t['id']}", "ip": MM_HOST_IP, "platform": "GOG"}
-                  for role, t in (("host", host), ("client", client))],
+        "users": [{"id": str(t["user_id"]), "access_key": key, "ip": MM_HOST_IP, "platform": "GOG"}
+                  for t, key in zip((host, client), access_keys(host["account_id"], client["account_id"]))],
     }
     for t, other in ((host, client), (client, host)):
         t["phase"] = 1
@@ -868,6 +876,7 @@ def pair_if_possible(ticket):
 
 
 _public_info = {}     # { user_id: (visible, worn items) }, until the account is saved again
+_chat = {}            # { user_id: messages on their way }, see /chat
 _temporary_ids = {}   # { temporary ID: user_id }, see temporary_id
 
 
@@ -1864,12 +1873,22 @@ class GwentHandler(BaseHTTPRequestHandler):
 
         # ---- GOG Users API (users.gog.com) ----
         # GET /users?ids=<id1>,<id2>  — returns user profile info from users.json
+        # GET /users?username=<name> — the search in the contacts window. Friends and recent
+        # opponents know each other's ID anyway; for everyone else it is a temporary one.
         if path == "/users":
             from urllib.parse import urlparse, parse_qs
             qs = parse_qs(urlparse(self.path).query)
             requested_ids = []
             if "ids" in qs:
                 requested_ids = [i.strip() for i in qs["ids"][0].split(",")]
+            found = _db.get_user_by_username(qs["username"][0].strip()) if "username" in qs and USE_SQLITE else None
+            if found:
+                me = int(_extract_uid_from_jwt(self.headers.get("Authorization", "")) or 0)
+                known = found["id"] in _friends.get(me, {}) or any(o["user_id"] == found["id"] for o in _recent_opponents.get(me, []))
+                if found["id"] != me:
+                    requested_ids = [found["id"]]
+                    if not known:
+                        self.hidden_id = (str(found["id"]).encode(), str(temporary_id(found["id"])).encode())
 
             # Load all known users
             all_users = _load_users_json()
@@ -1988,6 +2007,18 @@ class GwentHandler(BaseHTTPRequestHandler):
             self.send_json(self.collection_response(
                 [{"season_id": r["season"], "rank_id": r["rank"], "leaderboard": "all_platforms"} for r in rows]))
 
+        # ---- What many players wear, for contact lists of more than five ----
+        elif path == "/users/public":
+            from urllib.parse import urlparse, parse_qs
+            wanted = parse_qs(urlparse(self.path).query).get("user_ids", [""])[0].split(",")
+            self.send_json(self.collection_response([
+                {"user_id": number, "public_profile_hidden": False, "platform": "GOG", "equipped": [
+                    {"id": item, "item_definition": {"id": item, "item_template": {
+                        "id": item, "name": "", "category": kind.capitalize(), "consumable": False}, "parameters": {}},
+                     "state": "Equipped", "user_id": number}
+                    for kind, item in public_info(_temporary_ids.get(number, number))[1].items()]}
+                for number in (int(w) for w in wanted if w.isdigit())]))
+
         # ---- Public profile — host-aware, must distinguish profile vs rankings/inventory ----
         elif re.match(r"^/users/\d+/public$", path):
             host = self.headers.get("Host", "")
@@ -2000,8 +2031,8 @@ class GwentHandler(BaseHTTPRequestHandler):
                     "accomplishments": data.get("accomplishments", []),
                     "stats": {
                         "wins": profile_wins(data),
-                        "ggs_sent_count": 0,
-                        "ggs_received_count": 0
+                        "ggs_sent_count": data.get("ggs_sent", 0),
+                        "ggs_received_count": data.get("ggs_received", 0)
                     },
                     "public_profile_hidden": False,
                     "platform": "GOG"
@@ -2063,8 +2094,8 @@ class GwentHandler(BaseHTTPRequestHandler):
                         "accomplishments": data.get("accomplishments", []),
                         "stats": {
                             "wins": profile_wins(data),
-                            "ggs_sent_count": 0,
-                            "ggs_received_count": 0
+                            "ggs_sent_count": data.get("ggs_sent", 0),
+                            "ggs_received_count": data.get("ggs_received", 0)
                         },
                         "equipped_items": [
                             {
@@ -2602,6 +2633,18 @@ class GwentHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(e)}, status=500)
             return
 
+        # ---- A chat message to a friend who is in the game. It is passed on with the ----
+        # ---- answer to the friend's next poll and then forgotten.                   ----
+        if path == "/chat":
+            body = json.loads(raw_body) if raw_body else {}
+            user = find_user_by_login(str(body.get("username", "")), body.get("id"))
+            to, text = int(body.get("to") or 0), str(body.get("text", ""))[:500]
+            delivered = bool(user and text and is_online(to) and _friends.get(user["id"], {}).get(to) == 2)
+            if delivered:
+                _chat.setdefault(to, collections.deque(maxlen=50)).append({"from": str(user["id"]), "text": text})
+            self.send_json({"delivered": delivered})
+            return
+
         # ---- Show or hide a player in /online. Without "visible" it only tells ----
         if path == "/online/visibility":
             body = json.loads(raw_body) if raw_body else {}
@@ -3084,8 +3127,7 @@ class GwentHandler(BaseHTTPRequestHandler):
                 if inv["confirmation_owner"] and inv["confirmation_invited"] and inv["lobby_id"] is None:
                     lobby_id = _mm_next_id
                     _mm_next_id += 1
-                    host_key = "host-key-{}".format(inv["user_id"])
-                    client_key = "client-key-{}".format(inv["invited_user_id"])
+                    host_key, client_key = access_keys(inv["user_id"], inv["invited_user_id"])
                     lobby = {
                         "id": lobby_id,
                         "endpoint": "ws://{}:{}".format(MM_HOST_IP, MM_GAME_PORT),
@@ -3123,65 +3165,24 @@ class GwentHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
         elif re.match(r"^/games/\d+/gg$", path):
-            # POST /games/{game_id}/gg
-            # Body: {"username": "<sender>"} (GwentWebServiceClient.DTO.GoodGame)
-            # Grant 5 gold to the local (opponent) account and push a good_game
-            # broker notification so the receiving client shows the slide toast.
-            m_gg  = re.match(r"^/games/(\d+)/gg$", path)
-            gg_game_id   = int(m_gg.group(1)) if m_gg else 0
-            length       = int(self.headers.get("Content-Length", 0))
-            gg_body      = body
-            sender_name  = gg_body.get("username", "Opponent")
-            # +5 gold for the opponent — in multi-user, we don't know which
-            # user is the recipient from this path alone; skip gold grant for now.
-            # TODO: pass recipient user_id in the GG body from the game client
-            data = load_data(uid)
-            for c in data.setdefault("currencies", []):
-                if c["currency"]["id"] == 1:
-                    c["amount"] = c.get("amount", 0) + 5
-                    break
-            save_data(data, uid)
-            print(f"[GG] game_id={gg_game_id} sender={sender_name!r} +5 gold granted")
-
-            # Push good_game notification to broker.
-            # MatchRewardManager.ValidateNotification: no context.tag, but
-            # notification.Type == good_game -> routes to GoodGame RewardSource.
-            # The notification payload must have sender.id and sender.username so
-            # GoodGameSender deserialises correctly.
-            gg_key = (gg_game_id, sender_name)
-            if gg_key not in _gg_sent_games:
-                _gg_sent_games.add(gg_key)
-                try:
-                    import socket as _socket
-                    # Look up sender's user_id to exclude them from receiving their own GG
-                    sender_uid = None
-                    for u in _load_users_json():
-                        if u.get("username") == sender_name:
-                            sender_uid = str(u["id"])
-                            break
-                    notif = json.dumps({
-                        "type":    "good_game",
-                        "context": {"game_id": gg_game_id},
-                        "payload": {
-                            "sender": {
-                                "id":       sender_name,
-                                "username": sender_name,
-                            }
-                        },
-                        "exclude_user_id": sender_uid,
-                    })
-                    hdr = "POST / HTTP/1.1\r\nContent-Length: " + str(len(notif)) + "\r\n\r\n"
-                    s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-                    s.settimeout(2)
-                    s.connect(("127.0.0.1", 8446))
-                    s.sendall(hdr.encode() + notif.encode())
-                    s.recv(64)
-                    s.close()
-                except Exception as e:
-                    print(f"[GG] Broker push failed: {e}")
-            else:
-                print(f"[GG] game_id={gg_game_id} sender={sender_name!r} already sent, skipping")
-
+            # "Good game" on the results screen: once per match and player, 5 ore for the
+            # opponent, who also sees who sent it. AI opponents don't mind.
+            game_id = int(path.split("/")[2])
+            sender = _db.get_user_by_username(str(body.get("username", ""))) if USE_SQLITE else None
+            opponent = _finished_matches.get(game_id, {}).pop(sender["id"], None) if sender else None
+            if sender:
+                with _request_lock(sender["id"]):
+                    data = load_data(sender["id"])
+                    data["ggs_sent"] = data.get("ggs_sent", 0) + 1
+                    save_data(data, sender["id"])
+            if opponent:
+                with _request_lock(opponent):
+                    data = load_data(opponent)
+                    data["ggs_received"] = data.get("ggs_received", 0) + 1
+                    get_currency(data, 1)["amount"] += 5
+                    save_data(data, opponent)
+                trigger_broker({"type": "good_game", "context": {"game_id": game_id}, "target_user_id": str(opponent),
+                                "payload": {"sender": {"id": str(temporary_id(sender["id"])), "username": sender["username"]}}}, data)
             self.send_response(200)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -3533,6 +3534,8 @@ class InternalHandler(BaseHTTPRequestHandler):
                 "online": str(sum(uid != target_id and is_online(uid) for uid in list(_last_seen))),
                 "visible": str(public_info(target_id)[0]).lower(),
             }
+            if target_id in _chat:
+                rev["chat"] = json.dumps(list(_chat.pop(target_id)))
             _last_seen[target_id] = __import__("time").time()
             if queue:
                 inv = dict(queue.pop(0))
@@ -3616,6 +3619,9 @@ class InternalHandler(BaseHTTPRequestHandler):
                             opps.insert(0, opp_entry)
                             _recent_opponents[me["user_id"]] = opps[:20]
                     del _game_finish_pairs[game_id]
+                    _finished_matches[game_id] = {pair[0]["user_id"]: pair[1]["user_id"], pair[1]["user_id"]: pair[0]["user_id"]}
+                    while len(_finished_matches) > 100:
+                        _finished_matches.pop(next(iter(_finished_matches)), None)
 
             body_resp = b"OK"
             self.send_response(200)
