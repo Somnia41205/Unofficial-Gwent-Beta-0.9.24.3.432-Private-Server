@@ -9,7 +9,7 @@ import re
 import threading
 import time
 import random
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import xml.etree.ElementTree as ET
 
 import arena
@@ -246,9 +246,10 @@ def match_result(won, rounds_won):
 def performance_xp(rounds, cards):
     return sum(XP_ROUNDS[:rounds]) + XP_PER_CARD * cards
 
-# A challenge has no XP for winning, only performance (the client shows it that way). The
-# client doesn't report rounds and cards, so this is a usual 2:0.
-CHALLENGE_XP = performance_xp(2, 13)
+def challenge_xp(report):
+    """A won challenge has no XP for winning, only performance (the client shows it that
+    way). Older mods don't tell rounds and cards; then it is a usual 2:0."""
+    return performance_xp(int(report.get("rounds", 2)), int(report.get("hand_cards", 13)))
 
 def match_xp(report, won, rounds_won):
     """XP for a match the mod reported. Older mods don't tell the finished rounds, and
@@ -776,6 +777,7 @@ def _extract_uid_from_jwt(auth_header):
 
 DEFAULT_SETTINGS = {
     "ranked_ai": True,      # do ranked matches against the AI change the points?
+    "holiday": "season",    # the Midwinter Hunt: "season" (every winter), "always" or "off"
 }
 
 def server_setting(name):
@@ -789,6 +791,20 @@ def server_setting(name):
     except (ValueError, AttributeError) as e:
         print(f"[SETTINGS] settings.json is not valid, using the defaults: {e}")
     return DEFAULT_SETTINGS[name]
+
+
+def running_holiday(now=None):
+    """The holiday event that runs now, as {"id", "start", "end"}, or None. Like in 2017
+    and 2018, the Midwinter Hunt lasts from 19 December to 9 January, 13:00 UTC."""
+    setting = server_setting("holiday")
+    now = now or datetime.now(timezone.utc)
+    end = datetime(now.year, 1, 9, 13, tzinfo=timezone.utc)
+    if now >= end:
+        end = end.replace(year=now.year + 1)
+    start = now - timedelta(days=1) if setting == "always" else datetime(end.year - 1, 12, 19, tzinfo=timezone.utc)
+    if setting == "off" or now < start:
+        return None
+    return {"id": "holiday_03", "start": start.isoformat(), "end": end.isoformat()}
 
 
 def waiting_tickets():
@@ -1043,7 +1059,8 @@ def _pick_reward_card(card):
 
 
 NO_GOODS = {"currencies": [], "items": [], "cards": []}
-WON_ITEMS = seasons.ranked_items() | {arena.BORDER, arena.TITLE, arena.AVATAR}
+# The last three are the Midwinter Hunt's. Those of the older events can't be won, so everybody has them.
+WON_ITEMS = seasons.ranked_items() | {arena.BORDER, arena.TITLE, arena.AVATAR} | {25020, 35020, 45020}
 
 # What an inventory counts, by the original item definition ids. Clients need to know them.
 TICKET = 4      # for the Arena, called Mirror Shard in the game
@@ -1060,8 +1077,8 @@ ITEM_DEFINITIONS = {
 _granted_item_ids = itertools.count(int(time.time() * 1000))
 
 def owns_vanity(data, item_id):
-    """Accounts with a "ranked_items" list have to win those items, in ranked play and
-    the Arena. Older and full-collection accounts have no such list and own everything."""
+    """Accounts with a "ranked_items" list have to win those items, in ranked play, the
+    Arena and the holiday event. Older and full-collection accounts have no such list and own everything."""
     return item_id not in WON_ITEMS or item_id in data.get("ranked_items", [item_id])
 
 
@@ -1749,7 +1766,7 @@ class GwentHandler(BaseHTTPRequestHandler):
 
         # ---- Settings of this server (mod) ----
         if path == "/settings":
-            self.send_json({name: server_setting(name) for name in DEFAULT_SETTINGS})
+            self.send_json({"ranked_ai": server_setting("ranked_ai"), "holiday": running_holiday()})
             return
 
         # ---- GOG Auth API (auth.gog.com) ----
@@ -2797,8 +2814,7 @@ class GwentHandler(BaseHTTPRequestHandler):
             if acc_type:
                 accomplishments = data.setdefault("accomplishments", [])
                 # The accomplishment's own reward is paid only the FIRST time.
-                # Repeats still earn XP + crowns, and must still notify, or the
-                # outcome screen never completes.
+                # Repeats must still notify, or the outcome screen never completes.
                 goods = {"currencies": [], "items": [], "cards": []}
                 new_acc = next((a for a in accomplishments if a.get("type") == acc_type), None)
                 if new_acc is None:
@@ -2808,9 +2824,11 @@ class GwentHandler(BaseHTTPRequestHandler):
                     }
                     accomplishments.append(new_acc)
                     goods = grant_goods(data, roll_reward(find_reward("accomplishment", accomplishment=acc_type)))
-                # The client sends only the type. It is sent for wins, and a match
-                # is won with two rounds (RoundManager: Crowns >= 2).
-                progress = award_match_progress(data, True, 2, CHALLENGE_XP)
+                # Sent for won challenges and event matches, and for steps of the
+                # tutorials, which are no match. A challenge has no crowns: its outcome
+                # screen shows the reward and the XP, and no daily bar.
+                won_match = acc_type.startswith(("challenge_faction_", "holiday_"))
+                progress = award_match_progress(data, True, 2, challenge_xp(body) if won_match else 0, daily=False)
                 save_data(data, uid)
                 trigger_broker({"acc_type": acc_type,
                                 "target_user_id": str(uid) if uid else None,

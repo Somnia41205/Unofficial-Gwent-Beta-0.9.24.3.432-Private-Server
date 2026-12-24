@@ -32,6 +32,10 @@ real matches against other people.
   legendary for all nine. New accounts get their first run for free.
 - **Daily quests:** a new one every day at 00:00 UTC, up to three at a time, for 40 to
   80 ore each. You can swap one a day. Matches against the AI count too.
+- **Challenges:** the 30 original leader challenges, with their leader cards and other rewards.
+- **The Midwinter Hunt:** the original holiday event, every winter from 19 December to
+  9 January. Six matches with Geralt, Djenge Frett and the Phoenix, with an expert mode and
+  the original rewards, including the Phoenix avatar.
 - **Buy and open kegs** to expand your collection.
 - **Buy meteorite powder** with ore.
 - **See who is online** in the launcher, and hide yourself if you like.

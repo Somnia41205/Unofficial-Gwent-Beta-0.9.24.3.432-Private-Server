@@ -54,6 +54,7 @@ namespace GwentBetaRestorationMod
             Patch_GOGCertificateValidator.Apply(_harmony);
             Network.DirectConnect.Apply(_harmony);
             Network.SmartAIMatches.Apply(_harmony);
+            Network.HolidayEvents.Apply(_harmony);
 
             _harmony.PatchAll(typeof(GwentBetaModMain).Assembly);
             LoggerInstance.Msg("All Harmony patches applied (except deferred ones).");

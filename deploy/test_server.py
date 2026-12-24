@@ -63,6 +63,7 @@ REWARDS = [
     _reward("progression_small_reward", [], [(0.5, _ore(15)), (0.5, _ore(15))]),
     _reward("accomplishment", {"accomplishment": "challenge_x"},
             [(1, {"cards": [{"amount": 2, "card_definition_id": "20257201"}], **_ore(50)})]),
+    _reward("accomplishment", {"accomplishment": "holiday_03_06"}, [(1, {"item_definitions": [{"id": 45020}], **_ore(50)})]),
 ]
 with open(os.path.join(_tmp.name, "rewards.json"), "w", encoding="utf-8-sig") as f:
     json.dump({"items": REWARDS}, f)
@@ -532,10 +533,10 @@ class Ranked(Base):
                 f.write(text)
         self.addCleanup(lambda: os.remove(os.path.join(_tmp.name, "settings.json")))
         self.join()
-        self.assertEqual(call(DIRECT + "/settings")[1], {"ranked_ai": True})
+        self.assertEqual(call(DIRECT + "/settings")[1], {"ranked_ai": True, "holiday": server.running_holiday()})
         self.play(40)
         settings('{"ranked_ai": false}')
-        self.assertEqual(call(DIRECT + "/settings")[1], {"ranked_ai": False})
+        self.assertIs(call(DIRECT + "/settings")[1]["ranked_ai"], False)
         xp = self.data()["experience"]
         self.play(41)
         self.assertEqual((self.row()["points"], self.row()["wins"], self.data()["experience"] - xp), (50, 1, 75))
@@ -934,14 +935,46 @@ class Challenges(Base):
         call(url, {"type": "challenge_x"})
         d = self.data()
         self.assertEqual([c["card_definition"]["id"] for c in d["cards"]], [20257201] * 2)
-        self.assertEqual(self.amount(1), 1000 + 50 + 15 + 15)   # challenge once, small daily reward twice
-        self.assertEqual((d["experience"], d["crown_pieces_today"], len(d["accomplishments"])), (128, 4, 1))
+        self.assertEqual(self.amount(1), 1000 + 50)     # once
+        self.assertEqual((d["experience"], d.get("crown_pieces_today", 0), len(d["accomplishments"])), (0, 0, 1))
         self.assertEqual((len(sent[0]["cards"]), len(sent[1]["cards"])), (2, 0))
 
     def test_level_reward_is_paid_after_a_challenge(self):
         self.set(experience=399)
-        call(f"{GAME}/users/{self.uid}/accomplishments", {"type": "challenge_y"})
+        call(f"{GAME}/users/{self.uid}/accomplishments", {"type": "holiday_03_01"})
         self.assertEqual(self.data()["inventory"], {"1": 1})
+
+    def test_xp_only_for_matches(self):
+        def xp(uid, **body):
+            before = self.data(uid).get("experience", 0)
+            call(f"{GAME}/users/{uid}/accomplishments", body)
+            return self.data(uid).get("experience", 0) - before
+        self.assertEqual(xp(self.uid, type="challenge_faction_1_leader_1_match_1", rounds=3, hand_cards=16), 93)
+        self.assertEqual(xp(self.uid, type="holiday_03_02", rounds=1, hand_cards=7), 26)
+        self.assertEqual(xp(self.uid, type="challenge_faction_1_leader_1_match_2"), 64)     # an older mod
+        self.assertEqual(xp(self.uid, type="shop_tutorial_started", rounds=2, hand_cards=9), 0)
+        self.assertEqual((self.data().get("crown_pieces_today", 0), self.data().get("wins_today", 0)), (0, 0))
+        self.assertEqual([s["crowns_after"] for s in sent], [0] * 4)                        # but the client is told
+
+
+class Holidays(Base):
+    def test_avatar_has_to_be_won(self):
+        self.assertTrue(server.owns_vanity(self.data(), 45020))         # an older account
+        self.set(ranked_items=[])
+        self.assertFalse(server.owns_vanity(self.data(), 45020))
+        call(f"{GAME}/users/{self.uid}/accomplishments", {"type": "holiday_03_06", "rounds": 1, "hand_cards": 5})
+        self.assertTrue(server.owns_vanity(self.data(), 45020))
+        self.assertEqual((sent[0]["items"][0]["item_def_id"], self.amount(1), self.data()["experience"]), (45020, 1050, 20))
+
+    def test_every_winter(self):
+        def at(setting, *date):
+            with unittest.mock.patch.object(server, "server_setting", lambda name: setting):
+                return server.running_holiday(datetime(*date, tzinfo=timezone.utc))
+        winter = {"id": "holiday_03", "start": "2026-12-19T00:00:00+00:00", "end": "2027-01-09T13:00:00+00:00"}
+        self.assertEqual([at("season", *d) for d in ((2026, 12, 18, 23), (2026, 12, 19), (2027, 1, 9, 12), (2027, 1, 9, 13), (2026, 7, 1))],
+                         [None, winter, winter, None, None])
+        self.assertEqual(at("always", 2026, 7, 1), {"id": "holiday_03", "start": "2026-06-30T00:00:00+00:00", "end": "2027-01-09T13:00:00+00:00"})
+        self.assertIsNone(at("off", 2026, 12, 24))
 
 
 class Ports(Base):

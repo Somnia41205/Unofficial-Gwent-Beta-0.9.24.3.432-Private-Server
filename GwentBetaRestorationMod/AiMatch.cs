@@ -155,7 +155,7 @@ namespace GwentBetaRestorationMod.Network
             }), false, 1000);
         }
 
-        private static void Ask(string path, Action<string> onAnswer)
+        internal static void Ask(string path, Action<string> onAnswer)
         {
             string url = DirectConnect.WebAddress + path;
             ThreadPool.QueueUserWorkItem(delegate (object state)

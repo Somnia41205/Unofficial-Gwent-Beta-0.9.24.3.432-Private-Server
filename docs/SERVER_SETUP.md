@@ -165,6 +165,7 @@ it's a checkbox.
 | Setting | Default | Meaning |
 |---|---|---|
 | `ranked_ai` | `true` | Ranked matches against the AI change your points. With `false` they only give the usual rewards. |
+| `holiday` | `"season"` | The Midwinter Hunt event: `"season"` runs it every winter from 19 December to 9 January, `"always"` all year, `"off"` never. Players see a change the next time they start the game. |
 
 ## If something's wrong
 
