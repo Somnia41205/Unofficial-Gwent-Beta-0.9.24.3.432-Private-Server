@@ -23,9 +23,15 @@ for f in $PROGRAMS static; do [ -e "$SRC/$f" ] || fail "$f is missing next to th
 [ -n "$UPDATE" ] || [ -d "$SRC/Data_definitions" ] || fail "Data_definitions is missing, see the guide"
 
 echo "[1/6] Packages"
-if ! { command -v nginx && command -v openssl && command -v curl && python3 -c "import websockets"; } >/dev/null 2>&1; then
+# Before version 10, websockets doesn't work with Python 3.10. Ubuntu 22.04 has just this combination.
+websockets_ok() { python3 -c "import sys, websockets; sys.exit(int(websockets.__version__.split('.')[0]) < 10)" 2>/dev/null; }
+if ! { command -v nginx && command -v openssl && command -v curl && websockets_ok; } >/dev/null; then
     apt-get update -qq
     apt-get install -y -qq python3 python3-websockets nginx openssl curl
+    if ! websockets_ok; then
+        apt-get install -y -qq --no-install-recommends python3-pip
+        pip3 install -q "websockets>=10"
+    fi
 fi
 
 echo "[2/6] User, folders, certificate"
@@ -65,7 +71,7 @@ install_files() {       # from a folder; an older version may not have all of th
 install_files "$SRC"
 # The rewards.json in the repository may be the empty one.
 [ ! -f "$SRC/rewards.json" ] || [ "$(stat -c %s "$SRC/rewards.json")" -lt 1000 ] || cp "$SRC/rewards.json" $DIR/
-[ ! -d "$SRC/Data_definitions" ] || { rm -rf $DIR/Data_definitions && cp -r "$SRC/Data_definitions" $DIR/; }
+[ ! -d "$SRC/Data_definitions" ] || { rm -rf $DATA/Data_definitions && cp -r "$SRC/Data_definitions" $DATA/; }
 chown -R gwent:gwent $DIR
 for part in $PARTS; do
     cat > /etc/systemd/system/$part.service <<EOF
@@ -80,6 +86,11 @@ EnvironmentFile=$DIR/gwent.env
 ExecStart=/usr/bin/python3 $DIR/${part#gwent-}.py
 Restart=always
 RestartSec=5
+# Every player in the game has a connection and a thread. The usual limits end at about 1000.
+LimitNOFILE=65536
+TasksMax=8192
+# When the CPU is busy, matches come before everything else.
+CPUWeight=$([ $part = gwent-server ] && echo 100 || echo 1000)
 
 [Install]
 WantedBy=multi-user.target
@@ -99,9 +110,14 @@ systemctl enable -q $PARTS gwent.target
 systemctl restart $PARTS
 
 echo "[5/6] Does it work?"
+websocket_answers() {   # curl waits for more until its time is up
+    { curl -si -m 1 -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" \
+        -H "Sec-WebSocket-Key: $(openssl rand -base64 16)" "http://127.0.0.1:$1" || true; } | grep -aq " 101 "
+}
 working() {
     for i in $(seq 20); do
-        curl -sf -m 5 http://127.0.0.1:8448/settings >/dev/null && systemctl is-active -q $PARTS && return 0
+        curl -sf -m 5 http://127.0.0.1:8448/settings >/dev/null && systemctl is-active -q $PARTS &&
+            websocket_answers 7777/ && websocket_answers 8445/ && return 0
         sleep 1
     done
     return 1
@@ -118,6 +134,8 @@ if ! working; then
     fail "the server didn't start, see above"
 fi
 echo "New launchers: yes"
+[ -f $DATA/Data_definitions/Templates.xml ] || [ -f $DIR/Data_definitions/Templates.xml ] ||
+    echo "WARNING: $DATA/Data_definitions is missing. New accounts get no cards. See step 2 of the guide."
 
 echo "[6/6] nginx, for launchers up to v1.0.3"
 if grep -q gwent-server /etc/nginx/nginx.conf; then     # set up by hand from an older nginx-gwent.conf

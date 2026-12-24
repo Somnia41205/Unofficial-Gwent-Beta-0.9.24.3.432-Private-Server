@@ -8,12 +8,15 @@ server or its database.
 import asyncio
 import base64
 import contextlib
+import gzip
 import http.client
 import io
 import json
 import os
+import socket
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -83,6 +86,10 @@ import relay  # noqa: E402
 import seasons  # noqa: E402
 import server  # noqa: E402
 
+for name in ("online_ids", "_searching", "online_players"):      # the tests don't want to wait until an answer is worked out again
+    setattr(server, name, getattr(server, name).__wrapped__)
+server.LEADERBOARD_SECONDS = 0
+server.Door.MOST = server.RequestHandler.door.rate = server.RequestHandler.door.places = 10**6
 server._card_pool = {1: [101], 2: [202], 4: [404], 8: [808, 202572]}
 sent = []   # what server.py would hand to broker.py
 _real_trigger = server.trigger_broker
@@ -1332,6 +1339,178 @@ class Cards(Base):
                                 "non_premium": {"Neutral": 3, "NorthernKingdom": 1},
                                 "premium": {"Neutral": 2, "NorthernKingdom": 1}})
         self.assertEqual(set(counts["any"]), set(server.FACTION_INT_TO_GOG.values()))
+
+
+class UserData(unittest.TestCase):
+    TEXT = '{"cards": [{"id": 1, "card_definition": {"id": 100}}, {"id": 2, "card_definition": {"id": 200}}], "decks": [{"id": 5}], "x": 1}'
+
+    def load(self):
+        data = db.UserData.from_json(self.TEXT)
+        self.assertIsNotNone(data.cards_text)       # not read yet
+        return data
+
+    def test_the_cards_never_get_lost(self):
+        whole = json.loads(self.TEXT)
+        for use in (dict, lambda d: {**d}, lambda d: {k: d[k] for k in d}, lambda d: dict(d.items()), lambda d: json.loads(json.dumps(dict(d))),
+                    lambda d: json.loads(d.to_json())):
+            self.assertEqual(use(self.load()), whole)
+        data = self.load()
+        self.assertTrue("cards" in data and "nothing" not in data)
+        data["x"] = 2
+        self.assertIsNotNone(data.cards_text)
+        self.assertEqual(json.loads(data.to_json()), dict(whole, x=2))
+        data["cards"].append({"id": 3})
+        self.assertEqual(len(json.loads(data.to_json())["cards"]), 3)
+        data = self.load()
+        data.update(cards=[])
+        self.assertEqual(json.loads(data.to_json())["cards"], [])
+
+    def test_other_orders_work_too(self):
+        for text in ('{"x": 1, "cards": [], "decks": []}', '{"cards": [], "x": 1, "decks": []}', '{"cards": [], "decks": []}'):
+            data = db.UserData.from_json(text)
+            self.assertEqual((dict(data), json.loads(db.UserData.from_json(text).to_json() if len(data) > 2 else text)), (json.loads(text),) * 2)
+
+
+class Load(Base):
+    """What keeps the server usable with a thousand players, see the roadmap."""
+
+    def test_worked_out_only_once_in_a_while(self):
+        calls = []
+        function = server.cached(60)(lambda: calls.append(1) or len(calls))
+        self.assertEqual([function(), function()], [1, 1])
+        function.forget()
+        self.assertEqual(function(), 2)
+
+    def test_fewer_polls_with_many_players(self):
+        pause = lambda uid: call(f"{PUBLIC}/internal/game_invitations/pending/{uid}")[1].get("pause")
+        self.assertIsNone(pause(self.uid))
+        with unittest.mock.patch.dict(server._last_seen, {10**12 + i: time.time() for i in range(500)}):
+            self.assertEqual(pause(self.uid), "10")
+            self.assertGreater(server._last_seen[self.uid], time.time() + 5)      # still there until the next poll
+            with unittest.mock.patch.dict(server._chatting, {self.uid: time.time() + 9}):
+                self.assertIsNone(pause(self.uid))
+            answer = call(f"{DIRECT}/online?first=3")[1]
+            self.assertLessEqual(len(answer["players"]), 3)
+
+    def test_compressed_answers(self):
+        plain = urllib.request.urlopen(f"{DIRECT}/rewards").read()
+        r = urllib.request.urlopen(urllib.request.Request(f"{DIRECT}/rewards", headers={"Accept-Encoding": "gzip,deflate"}))
+        self.assertEqual((r.headers["Content-Encoding"], gzip.decompress(r.read())), ("gzip", plain))
+
+    def test_cards_straight_from_the_database(self):
+        cards = [{"id": i, "card_definition": {"id": 100 * i, "premium": False}, "state": "New"} for i in range(3)]
+        self.set(cards=cards)
+        answer = call(f"{DIRECT}/users/{self.uid}/cards")[1]
+        self.assertEqual((answer["items"], answer["total_count"]), (cards, 3))
+
+    def test_the_door(self):
+        clock = [time.monotonic()]
+
+        def rush(door, delay, seconds):     # 10 per second want to come in
+            inside = 0
+            for _ in range(seconds * 10):
+                clock[0] += .1
+                inside += door.lets_in(delay, clock[0])
+            return inside / seconds
+        with unittest.mock.patch.object(server.Door, "MOST", 6.0):
+            door = server.Door()
+            self.assertAlmostEqual(rush(door, 0, 60), 6, delta=.2)
+            rush(door, 2, 30)
+            self.assertLess(rush(door, 2, 30), .4)          # too much to do: nearly nobody, but not nobody
+            self.assertGreater(rush(door, 2, 100), .2)
+            rush(door, 0, 250)
+            self.assertAlmostEqual(rush(door, 0, 30), 6, delta=.2)
+
+    def test_players_in_the_game_do_not_notice_the_door(self):
+        login = {"username": f"p{self.uid}", "id": self.uid}
+        with unittest.mock.patch.object(server.Door, "lets_in", lambda self, delay: False):
+            code, answer = call(f"{DIRECT}/login", login)
+            self.assertEqual((code, "Very many players" in answer["error"]), (503, True))
+            self.assertEqual(call(f"{DIRECT}/register", {"username": f"n{self.uid}"})[0], 503)
+            self.assertEqual(call(f"{DIRECT}/users/{self.uid}/decks")[0], 200)
+        self.assertEqual(call(f"{DIRECT}/login", login)[0], 200)
+
+    def test_results_of_matches_never_wait(self):
+        for _ in range(8):
+            server.RequestHandler.WORKING.acquire()
+        try:
+            self.assertEqual(call(f"{INTERNAL}/internal/friends_rev/1")[0], 200)
+        finally:
+            for _ in range(8):
+                server.RequestHandler.WORKING.release()
+
+    def test_nothing_is_done_for_those_who_have_left(self):
+        done = []
+        patch = unittest.mock.patch.object(server, "server_setting", side_effect=lambda name: done.append(name))
+        for _ in range(8):
+            server.RequestHandler.WORKING.acquire()
+        with patch:
+            stays, leaves = (socket.create_connection(("127.0.0.1", int(DIRECT.rsplit(":", 1)[1]))) for _ in range(2))
+            for s in (stays, leaves):
+                s.sendall(b"GET /settings HTTP/1.1\r\nHost: x\r\n\r\n")
+            time.sleep(.2)
+            leaves.close()
+            time.sleep(3.1)
+            for _ in range(8):
+                server.RequestHandler.WORKING.release()
+            self.assertIn(b"200", stays.recv(100))
+            stays.close()
+            time.sleep(.2)
+        self.assertEqual(done.count("ranked_ai"), 1)
+
+    def test_threads_are_used_again(self):
+        before = threading.active_count()
+        for _ in range(40):
+            call(f"{DIRECT}/settings")
+        self.assertLess(threading.active_count(), before + 5)
+
+    def test_older_databases_get_the_continents(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            path = os.path.join(folder, "gwent.db")
+            old = sqlite3.connect(path)
+            old.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, avatar_image_id TEXT, created_date TEXT, data TEXT)")
+            old.execute("""INSERT INTO users VALUES (1, 'a', '', '', '{"cards": [], "decks": [], "continent": "EU"}')""")
+            old.commit()
+            old.close()
+            code = "import db; db.init_db(); print(db._get_conn().execute('SELECT continent FROM users').fetchone()[0])"
+            r = subprocess.run([sys.executable, "-B", "-c", code], env=dict(os.environ, GWENT_DATA_DIR=folder), capture_output=True,
+                               text=True, cwd=os.path.dirname(os.path.abspath(__file__)))
+            self.assertEqual(r.stdout.strip(), "EU", r.stderr)
+
+    def test_new_accounts_with_all_cards(self):
+        accounts = []
+        for n in range(2):
+            code, account = call(f"{DIRECT}/register", {"username": f"all{n}-{self.uid}", "full_collection": True})
+            self.assertEqual(code, 201)
+            data = db.load_data(account["id"])
+            wanted = [i for rarity, ids in server._card_pool.items() for t in ids for i in (100 * t, 100 * t + 1)
+                      for _ in range(3 if rarity < 3 else 1)]
+            self.assertEqual([c["card_definition"]["id"] for c in data["cards"]], wanted)
+            self.assertEqual([c["id"] for c in data["cards"]], list(range(100001, data["next_card_id"])))
+            self.assertEqual(data["cards"][0], {"id": 100001, "state": "New", "card_definition": server.card_definition(wanted[0])
+                                                | {"rarity": 1}})
+            accounts.append(account["id"])
+        data = db.load_data(accounts[0])
+        data["cards"].clear()       # what one does with them has nothing to do with the other
+        db.save_data(data, accounts[0])
+        self.assertEqual(len(db.load_data(accounts[1])["cards"]), len(wanted))
+
+    def test_a_failed_registration_leaves_the_name_free(self):
+        name = f"late{self.uid}"
+        with unittest.mock.patch.object(db, "save_data", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertEqual(call(f"{DIRECT}/register", {"username": name})[0], 500)
+        self.assertEqual(call(f"{DIRECT}/register", {"username": name})[0], 201)
+
+
+class CardData(unittest.TestCase):
+    def test_found_next_to_the_program_too(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "Templates.xml")
+            with open(path, "w") as f:
+                f.write('<Template Type="CardTemplate" Id="7" Availability="1"><Rarity>1</Rarity><Kind>1</Kind></Template>')
+            with unittest.mock.patch.multiple(server, CARD_TEMPLATES_FILE="nowhere", _card_pool=None, _faction_map={}, _tier_map={},
+                                              _rarity_map={}, find_card_templates_file=lambda: path):
+                self.assertEqual(server.load_card_pool()[1], [7])
 
 
 class StarterDecks(unittest.TestCase):

@@ -209,7 +209,8 @@ class Server(unittest.TestCase):
         self.assertEqual(launcher.ask_server("127.0.0.1", "/online/visibility", me), {"visible": True})
         launcher.ask_server("127.0.0.1", "/online/visibility", dict(me, visible=False))
         self.assertEqual(launcher.ask_server("127.0.0.1", "/online/visibility", me), {"visible": False})
-        self.assertEqual(launcher.ask_server("127.0.0.1", "/online"), {"players": [], "searching": []})
+        server.online_players.forget()      # it is worked out only every 2 seconds
+        self.assertEqual(launcher.ask_server("127.0.0.1", "/online"), {"players": [], "count": 0, "searching": []})
 
     def test_server_not_there(self):
         with mock.patch.object(launcher, "SERVER_PORT", 1), self.assertRaisesRegex(launcher.ServerError, "No answer"):
@@ -224,6 +225,7 @@ class Server(unittest.TestCase):
         title, lines = launcher.describe_online([{"name": "B", "status": "searching:quick"}],
                                                 [{"name": "B", "type": "quick"}, {"name": "", "type": "ranked"}])
         self.assertEqual((title, lines[1:]), ("2 players online", [("Someone", "looking for a match (ranked)")]))
+        self.assertEqual(launcher.describe_online([{"name": "A", "status": "menus"}], count=900)[0], "900 players online")
 
     def test_every_server_has_its_own_account(self):
         # as launchers up to v1.0.3 saved it
@@ -539,6 +541,18 @@ class Window(unittest.TestCase):
         self.link("Back").press()
         self.assertEqual((self.app.page, self.app.cfg["server_ip"], self.app.cfg["username"]), ("play", "127.0.0.1", "Traveller"))
 
+    def test_in_line_when_the_server_is_too_busy(self):
+        account = self.with_account("play", "Patient")
+        busy = launcher.ServerError("Very many players")
+        busy.busy = True
+        answers = [busy, busy, account]
+        with mock.patch.object(launcher, "login_user", side_effect=answers) as login, mock.patch.object(launcher.random, "uniform", lambda a, b: .3), \
+                mock.patch.object(launcher, "start_game", return_value=mock.Mock(wait=lambda: 0)) as start, mock.patch.object(self.app, "iconify"):
+            self.button("Play").press()
+            self.until(lambda: "You're in line" in self.app.status[0])
+            self.until(lambda: start.called and self.app.busy is None)
+        self.assertEqual(login.call_count, 3)
+
     def test_an_account_the_server_does_not_know(self):
         self.app.cfg.update(gwent_path=self.game, server_ip="127.0.0.1")
         launcher.use_account(self.app.cfg, {"username": "Nobody", "user_id": 1})
@@ -618,6 +632,10 @@ class Window(unittest.TestCase):
         with mock.patch.object(self.app.server, "start", side_effect=RuntimeError("Another program uses port 7777.")):
             self.button("Start").press()
             self.until(lambda: "port 7777" in self.texts())
+        with mock.patch.object(launcher.host.Server, "answers", staticmethod(lambda: True)), mock.patch.object(self.app.server, "start") as start:
+            self.button("Start").press()
+            self.until(lambda: "already running a server" in self.texts())
+            start.assert_not_called()
 
     def test_keyboard(self):
         canvas = self.app.canvas

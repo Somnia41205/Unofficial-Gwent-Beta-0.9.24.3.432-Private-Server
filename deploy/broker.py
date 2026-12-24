@@ -795,7 +795,7 @@ def notification_trigger_server():
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("127.0.0.1", TRIGGER_PORT))   # server.py only, never players
-    s.listen(5)
+    s.listen(128)
     print(f"[BROKER] Trigger server on 127.0.0.1:{TRIGGER_PORT}")
     while True:
         conn, addr = s.accept()
@@ -877,7 +877,7 @@ if __name__ == "__main__":
     broker_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     broker_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     broker_sock.bind(("0.0.0.0", WS_PORT))
-    broker_sock.listen(5)
+    broker_sock.listen(1024)
     print(f"[BROKER] WebSocket broker on 0.0.0.0:{WS_PORT}")
 
     threading.Thread(target=notification_trigger_server, daemon=True).start()

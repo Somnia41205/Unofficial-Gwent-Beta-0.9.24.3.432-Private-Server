@@ -19,6 +19,7 @@ import ctypes
 import json
 import os
 import queue
+import random
 import subprocess
 import sys
 import threading
@@ -169,8 +170,9 @@ def log(text):
 
 
 class ServerError(Exception):
-    """A message for the player. refused: it is the server's answer, not a missing one."""
-    refused = False
+    """A message for the player. refused: it is the server's answer, not a missing one. busy: it has too
+    much to do right now."""
+    refused = busy = False
 
 
 def ask_server(server, path, body=None):
@@ -188,7 +190,8 @@ def ask_server(server, path, body=None):
         except Exception:
             message = f"The server answered with error {e.code}"
         error = ServerError(message[:1].upper() + message[1:])
-        error.refused = True
+        error.busy = e.code == 503
+        error.refused = not error.busy
         raise error from None
     except (OSError, ValueError):
         raise ServerError("No answer from the server. It may be offline, or too old for this launcher.") from None
@@ -208,10 +211,11 @@ def login_user(server, secret):
     return _account(ask_server(server, "/login", {"id" if secret.isdigit() else "code": secret, "launcher": VERSION}))
 
 
-def describe_online(players, searching=()):
+def describe_online(players, searching=(), count=0):
     """The title of the list of players and (name, what they do) for each. searching also has those
-    who don't want to be seen, without a name."""
-    players = players + [{"name": "Someone", "status": "searching:" + p["type"]} for p in searching if not p["name"]]
+    who don't want to be seen, without a name. count: how many there are, if players has only some."""
+    unseen = [{"name": "Someone", "status": "searching:" + p["type"]} for p in searching if not p["name"]]
+    players, count = players + unseen, max(count, len(players)) + len(unseen)
     if not players:
         return "Nobody is playing right now.", []
     lines = []
@@ -219,7 +223,7 @@ def describe_online(players, searching=()):
         kind, _, mode = p["status"].partition(":")
         lines.append((p["name"], {"menus": "in the menus", "playing": "playing"}.get(kind)
                       or "looking for a match (%s)" % MODES.get(mode, mode)))
-    return "1 player online" if len(players) == 1 else "%d players online" % len(players), lines
+    return "1 player online" if count == 1 else "%d players online" % count, lines
 
 
 def start_game(gwent):
@@ -369,10 +373,11 @@ class Launcher(tk.Tk):
             c.delete("players")
             if not isinstance(self.online, dict):
                 return c.itemconfig(title, text=self.online or "", fill=ui.DIM)
-            heading, lines = describe_online(self.online["players"], self.online.get("searching", ()))
+            count = self.online.get("count", 0)
+            heading, lines = describe_online(self.online["players"], self.online.get("searching", ()), count)
             c.itemconfig(title, text=heading, fill=ui.DIM)
             if len(lines) > rows:
-                lines = lines[:rows - 1] + [("and %d more" % (len(lines) - rows + 1), "")]
+                lines = lines[:rows - 1] + [("and %d more" % (max(count, len(lines)) - rows + 1), "")]
             for i, (name, doing) in enumerate(lines):
                 c.text(LEFT, 90 + 24 * i, name, tag="players")
                 c.text(LEFT + 200, 90 + 24 * i, doing, ui.TEXT if doing.startswith("looking") else ui.DIM, tag="players")
@@ -526,13 +531,25 @@ class Launcher(tk.Tk):
     def me(self, **more):
         return {"username": self.cfg["username"], "id": self.cfg["user_id"], "code": self.cfg.get("code"), **more}
 
+    def in_line(self, get_account):
+        """Runs get_account(), again and again while the server is too busy. Runs in a thread."""
+        for _ in range(100):
+            try:
+                return get_account()
+            except ServerError as e:
+                if not e.busy:
+                    raise
+            self.say_from_thread("Very many players want to play right now. You're in line, this can take a few minutes...")
+            time.sleep(random.uniform(10, 25))
+        return get_account()
+
     def sign_in(self, gwent, server, get_account):
         def work():
             self.prepare_game(gwent)
             if server == THIS_PC:
                 self.start_own_server(gwent)
             self.say_from_thread("Contacting the server...")
-            return get_account()
+            return self.in_line(get_account)
 
         def done(account, error):
             if error:
@@ -632,7 +649,7 @@ class Launcher(tk.Tk):
                 self.draw_online()
                 if answer:
                     self.tell_searching(answer.get("searching", []))
-        self.in_background(lambda: ask_server(server, "/online"), done)
+        self.in_background(lambda: ask_server(server, "/online?first=20"), done)
 
     def tell_searching(self, searching):
         now, news = time.monotonic(), []
@@ -675,7 +692,7 @@ class Launcher(tk.Tk):
                 self.start_own_server(gwent)
             self.say_from_thread("Contacting the server...")
             try:
-                use_account(self.cfg, self.sign_in_again())
+                use_account(self.cfg, self.in_line(self.sign_in_again))
             except ServerError as e:
                 if e.refused:
                     return str(e)
@@ -729,12 +746,18 @@ class Launcher(tk.Tk):
     def start_server(self):
         before, self.busy = self.busy, "setup"
 
+        def work():
+            if self.server.answers():       # to play on it is fine, but this page can't control it
+                raise RuntimeError("Another program is already running a server on this PC, maybe the older host program. "
+                                   "Close it first.")
+            self.start_own_server(self.cfg["gwent_path"])
+
         def done(_result, error):
             self.fail(error, busy=before) if error else self.say("", busy=before)
             if self.page == "host":
                 self.show("host")
         self.say("Starting your server...")
-        self.in_background(lambda: self.start_own_server(self.cfg["gwent_path"]), done)
+        self.in_background(work, done)
 
     def stop_server(self):
         self.server.stop()

@@ -50,7 +50,7 @@ python3 extract_data_definitions.py            # auto-detects common install pat
 python3 extract_data_definitions.py "D:\path\to\Gwent The Witcher Card Game"
 ```
 
-This writes `deploy/Data_definitions/` (Templates.xml, Abilities.xml, etc.).
+This writes `deploy/Data_definitions/` (Templates.xml, Abilities.xml, etc.). Without it, new accounts get no cards.
 
 Then, from the `deploy/` folder of **your local copy of this repo**, upload the server's files. The
 `Data_definitions/` you just generated are required for the first installation:

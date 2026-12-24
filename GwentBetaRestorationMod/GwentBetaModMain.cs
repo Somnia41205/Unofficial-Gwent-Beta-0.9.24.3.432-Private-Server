@@ -1873,6 +1873,7 @@ namespace GwentBetaRestorationMod
                 MelonLoader.MelonLogger.Msg("[GameInvite] Polling for invitations as " + myId);
                 while (_polling)
                 {
+                    int pause = 2;      // seconds; with very many players online, the server asks for more
                     try
                     {
                         string url = "http://" + Network.DirectConnect.ServerHost + ":8447/internal/game_invitations/pending/" + myId + Network.Searching.Question;
@@ -1893,6 +1894,7 @@ namespace GwentBetaRestorationMod
                             MelonLoader.MelonLogger.Msg("[GameInvite] Received invitation inv_id=" + invId + " from=" + senderName);
                             MelonLoader.MelonCoroutines.Start(FireInvitationCoroutine(__instance, senderName, invId));
                         }
+                        if (obj != null && obj.ContainsKey("pause")) int.TryParse(obj["pause"], out pause);
                         if (obj != null) Network.OnlinePlayers.Heard(obj);
                         if (obj != null) Network.FriendChat.Heard(obj);
                         if (obj != null) Network.Searching.Heard(obj);
@@ -1938,7 +1940,7 @@ namespace GwentBetaRestorationMod
                     }
                     catch (WebException) { /* timeout / no pending */ }
                     catch (Exception ex) { MelonLoader.MelonLogger.Warning("[GameInvite] Poll error: " + ex.Message); }
-                    Thread.Sleep(2000);
+                    Thread.Sleep(Math.Max(2, Math.Min(pause, 60)) * 1000);
                 }
             }) { IsBackground = true, Name = "GameInvitePoll" };
             _pollThread.Start();

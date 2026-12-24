@@ -2,8 +2,8 @@
 SQLite storage backend for Gwent Beta Private Server.
 
 Drop-in replacement for the per-user JSON file storage. Each user's game data
-is stored as a JSON blob in SQLite, providing atomic writes, no file-lock
-issues, and WAL-mode concurrency for ~50 simultaneous users.
+is stored as a JSON blob in SQLite, providing atomic writes and no file-lock
+issues.
 
 Usage in server.py:
     from db import load_data, save_data, load_users, save_user, register_user, get_user_by_id
@@ -39,21 +39,34 @@ DEFAULT_USER_DATA = {
 }
 
 # ---------------------------------------------------------------------------
-# Connection pool — one connection per thread (SQLite requirement)
+# Connection pool — every thread has a connection to itself while it needs one
 # ---------------------------------------------------------------------------
 _local = threading.local()
+_unused = []
 
 
 def _get_conn():
-    """Get or create a per-thread SQLite connection."""
-    if not hasattr(_local, "conn") or _local.conn is None:
-        conn = sqlite3.connect(DB_PATH, timeout=10)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.row_factory = sqlite3.Row
-        _local.conn = conn
+    """This thread's SQLite connection."""
+    if getattr(_local, "conn", None) is None:
+        try:
+            _local.conn = _unused.pop()
+        except IndexError:
+            # With many players at once, a change can wait for a while until it is its turn.
+            conn = sqlite3.connect(DB_PATH, timeout=60, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")   # safe with WAL; doesn't wait for the disk after every change
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.row_factory = sqlite3.Row
+            _local.conn = conn
     return _local.conn
+
+
+def release():
+    """At the end of a thread that served a request: another one may use its connection."""
+    conn, _local.conn = getattr(_local, "conn", None), None
+    if conn is not None:
+        conn.rollback()
+        _unused.append(conn)
 
 
 def init_db():
@@ -108,9 +121,12 @@ def init_db():
     #   code_used_from: where it was used last (a hash of the address)
     #   told: whether an old launcher's player has heard of the new one
     have = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
-    for column in ("code", "code_used_from", "told"):
+    #   continent: the one in data, for the regional leaderboards
+    for column in ("code", "code_used_from", "told", "continent"):
         if column not in have:
             conn.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
+            if column == "continent":
+                conn.execute("UPDATE users SET continent = json_extract(data, '$.continent')")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_code ON users (code)")
     conn.commit()
 
@@ -175,8 +191,8 @@ def get_user_by_username(username):
     }
 
 
-def save_user(user_dict):
-    """Insert or update a user in the registry."""
+def save_user(user_dict, commit=True):
+    """Insert or update a user in the registry. Without commit, a save_data() has to follow."""
     conn = _get_conn()
     conn.execute(
         """INSERT INTO users (id, username, avatar_image_id, created_date, data)
@@ -193,7 +209,8 @@ def save_user(user_dict):
             json.dumps(DEFAULT_USER_DATA),
         )
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def get_sign_in(user_id):
@@ -219,6 +236,70 @@ def get_user_by_code(code):
 # Per-user game data (replaces data_{user_id}.json)
 # ---------------------------------------------------------------------------
 
+class UserData(dict):
+    """A player's data. The cards are nearly all of it, but few requests need them, so they stay
+    text until somebody asks for them. In the database it is one JSON object as ever."""
+    cards_text = None
+    BEFORE, AFTER = '{"cards": ', '"decks": '      # save_data() writes these two first
+
+    @classmethod
+    def from_json(cls, text):
+        end = text.find("], " + cls.AFTER) + 1
+        if not text.startswith(cls.BEFORE + "[") or not end:
+            return cls(json.loads(text))
+        data = cls(json.loads("{" + text[end + 2:]))
+        data.cards_text = text[len(cls.BEFORE):end]
+        return data
+
+    def to_json(self):      # also for a plain dict
+        text = getattr(self, "cards_text", None)
+        cards = text if text is not None else json.dumps(self["cards"])
+        rest = {k: v for k, v in dict.items(self) if k not in ("cards", "decks")}
+        return "%s%s, %s%s, %s" % (UserData.BEFORE, cards, UserData.AFTER, json.dumps(self["decks"]), json.dumps(rest)[1:])
+
+    def _read_cards(self, key="cards"):
+        if key == "cards" and self.cards_text is not None:
+            text, self.cards_text = self.cards_text, None
+            super().__setitem__("cards", json.loads(text))
+
+    # Whoever goes through everything, or copies it, gets the cards as well.
+    def __iter__(self):
+        self._read_cards()
+        return super().__iter__()
+
+    def keys(self):
+        self._read_cards()
+        return super().keys()
+
+    def values(self):
+        self._read_cards()
+        return super().values()
+
+    def items(self):
+        self._read_cards()
+        return super().items()
+
+    def update(self, *args, **more):
+        for key, value in dict(*args, **more).items():
+            self[key] = value
+
+    def __getitem__(self, key):
+        self._read_cards(key)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        self._read_cards(key)
+        return super().get(key, default)
+
+    def __contains__(self, key):
+        return key == "cards" and self.cards_text is not None or super().__contains__(key)
+
+    def __setitem__(self, key, value):
+        if key == "cards":
+            self.cards_text = None
+        super().__setitem__(key, value)
+
+
 def load_data(user_id=None):
     """Load a user's game data. Creates default data if user has none.
 
@@ -228,7 +309,7 @@ def load_data(user_id=None):
     import copy
     if not user_id:
         # Legacy fallback — shouldn't happen in multi-user mode
-        return copy.deepcopy(DEFAULT_USER_DATA)
+        return UserData(copy.deepcopy(DEFAULT_USER_DATA))
 
     conn = _get_conn()
     row = conn.execute(
@@ -237,12 +318,12 @@ def load_data(user_id=None):
 
     if row is None:
         # User doesn't exist yet — create with defaults
-        return copy.deepcopy(DEFAULT_USER_DATA)
+        return UserData(copy.deepcopy(DEFAULT_USER_DATA))
 
     try:
-        saved = json.loads(row["data"])
+        saved = UserData.from_json(row["data"])
     except (json.JSONDecodeError, TypeError):
-        saved = copy.deepcopy(DEFAULT_USER_DATA)
+        saved = UserData(copy.deepcopy(DEFAULT_USER_DATA))
 
     # Merge any missing default keys (forward compat)
     for key, val in DEFAULT_USER_DATA.items():
@@ -260,8 +341,8 @@ def save_data(data, user_id=None):
     if not user_id:
         return
     conn = _get_conn()
-    blob = json.dumps(data)
-    conn.execute("UPDATE users SET data=? WHERE id=?", (blob, int(user_id)))
+    conn.execute("UPDATE users SET data=?, continent=? WHERE id=?",
+                 (UserData.to_json(data), data.get("continent"), int(user_id)))
     conn.commit()
 
 
@@ -311,7 +392,7 @@ def leaderboard(season, continent=None):
     rows = [dict(r) for r in _get_conn().execute(
         """SELECT r.*, u.username FROM rankings r JOIN users u ON u.id = r.user_id
            WHERE season=? AND wins + losses + draws > 0
-             AND (? IS NULL OR json_extract(u.data, '$.continent') = ?)
+             AND (? IS NULL OR u.continent = ?)
            ORDER BY points DESC, wins DESC, username""", (int(season), continent, continent))]
     for i, row in enumerate(rows):
         tied = i and row["points"] == rows[i - 1]["points"]

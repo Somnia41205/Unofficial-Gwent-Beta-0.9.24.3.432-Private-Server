@@ -37,7 +37,8 @@ mod. Otherwise decks show the wrong cards.
 
 ## Troubleshooting
 
-- **"Another program uses port ..."** A server is already running, maybe in another launcher or the old host program.
+- **"Another program is already running a server"** or **"Another program uses port ..."** It may be the old host program.
+  Close it first.
 - **"The server did not start."** The message names the log file with the reason. **Copy report** contains its end.
 - **Friends get "No answer from the server".** Check that they use the address from the page, that the firewall lets
   them in, and, over the internet, that the ports are forwarded.

@@ -1,10 +1,14 @@
 import collections
 import functools
+import gzip
 import hashlib
+import io
 import itertools
 import json
 import os
+import queue
 from http.server import HTTPServer, BaseHTTPRequestHandler
+import socket
 import socketserver
 import ssl
 import sys
@@ -13,6 +17,7 @@ import secrets
 import threading
 import time
 import random
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 import xml.etree.ElementTree as ET
 
@@ -136,7 +141,7 @@ def _bump_friends_rev(*user_ids):
         _friends_rev[u] = _friends_rev.get(u, 0) + 1
 
 _presence = {}  # { user_id: {"data": {"metadata": "..."}} }  — last presence POST per user
-_last_seen = {}  # { user_id: unix_ts } — updated by the mod's 2s invite poll; a user
+_last_seen = {}  # { user_id: unix_ts } — updated by the mod's invite poll, see poll_pause(); a user
                  # is reported online iff seen within PRESENCE_ONLINE_WINDOW seconds.
 PRESENCE_ONLINE_WINDOW = 10
 _recent_opponents = {}  # { user_id: [ {user_id, username, platform, player_result}, ... ] } (most recent first, max 20)
@@ -565,7 +570,7 @@ def find_card_templates_file():
         os.path.join(_here, "Data_definitions", "Templates.xml"),
     ]
     for path in candidates:
-        if os.path.exists(path):
+        if path and os.path.exists(path):
             return path
     return None
 
@@ -633,7 +638,7 @@ def load_card_pool():
     empty = {1: [], 2: [], 4: [], 8: []}
     pool, factions, tiers, rarities = {rarity: [] for rarity in empty}, {}, {}, {}
 
-    if CARD_TEMPLATES_FILE is None:
+    if not CARD_TEMPLATES_FILE or not os.path.exists(CARD_TEMPLATES_FILE):
         CARD_TEMPLATES_FILE = find_card_templates_file()
 
     if CARD_TEMPLATES_FILE and os.path.exists(CARD_TEMPLATES_FILE):
@@ -680,11 +685,57 @@ def load_card_pool():
     return _card_pool
 
 
+@functools.lru_cache(maxsize=1)
+def full_collection(pool):
+    """All cards a new account with everything gets, three of each bronze one, normal and premium: (cards, the
+    same as JSON). They are the same for everybody, so nobody may change them. pool: load_card_pool()"""
+    cards = []
+    for rarity, templates in pool:
+        for template in templates:
+            for full_id in (template * 100, template * 100 + 1):
+                for _ in range(3 if rarity in (1, 2) else 1):
+                    cards.append({"id": 100001 + len(cards), "state": "New", "card_definition": {
+                        "id": full_id, "card_template_id": template, "rarity": rarity, "premium": full_id % 100 == 1,
+                        "is_deleted": False}})
+    return cards, json.dumps(cards)
+
+
 def card_definition(full_id):
     """A card as it is stored, from its full number: template * 100, + 1 for premium."""
     load_card_pool()
     return {"id": full_id, "card_template_id": full_id // 100, "rarity": _rarity_map.get(full_id // 100, 1),
             "premium": full_id % 100 == 1, "is_deleted": False}
+
+
+_collection_counts = {}     # { user_id: ... }, until the account is saved again
+
+
+def collection_counts(uid, data):
+    """How many cards of each faction a player has, for the profile: (any, not premium, premium)."""
+    if str(uid) in _collection_counts:
+        return _collection_counts[str(uid)]
+    load_card_pool()  # ensure _faction_map is populated
+    faction_keys = ["Neutral", "Monster", "Nilfgaard", "NorthernKingdom", "Scoiatael", "Skellige"]
+    any_counts, non_premium_counts, premium_counts = ({k: 0 for k in faction_keys} for _ in range(3))
+
+    # The game works out the maximum itself (875 with the original cards): three
+    # of each bronze card and one of every other. So only copies that fit into
+    # a deck count, no matter whether they are premium.
+    copies = {}
+    for card in data["cards"]:
+        template_id, version = divmod(card["card_definition"]["id"], 100)
+        copies.setdefault(template_id, [0, 0])[version == 1] += 1
+    for template_id, (normal, premium) in copies.items():
+        faction_str = FACTION_INT_TO_GOG.get(_faction_map.get(template_id))
+        if faction_str is None:
+            continue
+        usable = 3 if _tier_map[template_id] == 2 else 1
+        any_counts[faction_str] += min(usable, normal + premium)
+        non_premium_counts[faction_str] += min(usable, normal)
+        premium_counts[faction_str] += min(usable, premium)
+    if any(any_counts.values()):
+        _collection_counts[str(uid)] = any_counts, non_premium_counts, premium_counts
+    return any_counts, non_premium_counts, premium_counts
 
 
 def repair_crafted_cards():
@@ -898,7 +949,9 @@ def pair_if_possible(ticket):
 
 _public_info = {}     # { user_id: (visible, worn items) }, until the account is saved again
 _chat = {}            # { user_id: messages on their way }, see /chat
+_chatting = {}        # { user_id: until when their chat counts as going on }
 _temporary_ids = {}   # { temporary ID: user_id }, see temporary_id
+_temporary_of = {}    # { user_id: temporary ID }
 
 
 def public_info(uid):
@@ -915,16 +968,50 @@ def temporary_id(uid):
     """The number that stands for a player in the online list, until the server restarts. User
     IDs work as passwords, so they can't be in there. It only opens the public pages, and
     works for friend requests and challenges (see TEMPORARY_ID)."""
-    for number, user_id in list(_temporary_ids.items()):
-        if user_id == uid:
-            return number
+    if uid in _temporary_of:
+        return _temporary_of[uid]
     number = random.randrange(10**16, 7 * 10**16)   # longer than user IDs, and GOG's library takes 56 bits
     _temporary_ids[number] = uid
+    _temporary_of[uid] = number
     return number
 
 
 def is_online(uid):
     return time.time() - _last_seen.get(uid, 0) < PRESENCE_ONLINE_WINDOW
+
+
+def cached(seconds):
+    """Decorator for a function without arguments whose answer may be a little old. With many players,
+    it would otherwise be worked out for every single request."""
+    def decorate(function):
+        kept, lock = [0, None], threading.Lock()
+
+        @functools.wraps(function)
+        def wrapper():
+            with lock:
+                if time.time() >= kept[0]:
+                    kept[:] = time.time() + seconds, function()
+                return kept[1]
+        wrapper.forget = lambda: kept.__setitem__(0, 0)
+        return wrapper
+    return decorate
+
+
+@cached(1)
+def online_ids():
+    return {uid for uid in list(_last_seen) if is_online(uid)}
+
+
+POLLS_PER_SECOND = 50
+
+
+def poll_pause(uid):
+    """How many seconds the mod should wait before it asks again. Every 2 seconds, unless so many players
+    are online that the server would have too much to do; then not more often than every 20 seconds.
+    Two who chat with each other don't notice. Older versions of the mod always wait 2 seconds."""
+    if time.time() < _chatting.get(uid, 0):
+        return 2
+    return min(max(2, len(online_ids()) // POLLS_PER_SECOND), 20)
 
 
 NEW_LAUNCHER = "github.com/Somnia41205"
@@ -948,15 +1035,25 @@ def tell_about_new_launcher(uid):
             queue.append({"inv_id": NOTICE_ID, "sender_id": "0", "sender_name": NOTICE})
 
 
+SEARCHING_SHOWN = 10
+
+
+@cached(1)
+def _searching():
+    """[(user ID, {"name", "type"})] of players who are looking for a match."""
+    with _mm_lock:
+        searching = [(t["account_id"], t["type"]) for t in waiting_tickets() if t["account_id"]][:SEARCHING_SHOWN + 1]
+    names = {who: _db.get_user_by_id(who) if USE_SQLITE and public_info(who)[0] else None for who, _ in searching}
+    return [(who, {"name": names[who]["username"] if names[who] else "", "type": kind}) for who, kind in searching]
+
+
 def searching_players(uid=None):
     """Who else is looking for a match right now: [{"name", "type"}], without the name of players who don't
-    want to be listed."""
-    with _mm_lock:
-        searching = [(t["account_id"], t["type"]) for t in waiting_tickets() if t["account_id"] and t["account_id"] != uid]
-    names = {who: _db.get_user_by_id(who) if USE_SQLITE and public_info(who)[0] else None for who, _ in searching}
-    return [{"name": names[who]["username"] if names[who] else "", "type": kind} for who, kind in searching]
+    want to be listed. A few are enough to say that it's worth searching."""
+    return [player for who, player in _searching() if who != uid][:SEARCHING_SHOWN]
 
 
+@cached(2)
 def online_players():
     """Who is in the game right now and wants to be seen, for the launcher and the game:
     [{"name", "status", "id", "avatar", "border", "title"}]. The id is a temporary one.
@@ -1075,6 +1172,7 @@ def save_data(data, user_id=None):
     if USE_SQLITE:
         _db.save_data(data, user_id)
         _public_info.pop(int(user_id or 0), None)
+        _collection_counts.pop(str(user_id), None)
         return
     if user_id:
         filepath = _user_data_path(user_id)
@@ -1118,6 +1216,19 @@ REWARDS_FILES = [
 ]
 
 _rewards_dump_cache = None
+
+@functools.lru_cache(maxsize=2)
+def reward_table(of_seasons):
+    """The answer with all rewards, 400 KB for every player who starts the game: (JSON, status, the same
+    compressed)."""
+    dump = load_rewards_dump()
+    # The original ranked rewards belong to the seasons of 2017 and 2018.
+    items = [r for r in dump["items"] if r.get("event_type") not in ("rank_up", "season_end", "season_end_elite_vanity")]
+    for season in of_seasons:
+        items += seasons.reward_definitions(season, dump["items"])
+    text = json.dumps({**dump, "items": items, "total_count": len(items)})
+    return text, 200, gzip.compress(text.encode())
+
 
 def load_rewards_dump():
     """Lazy-load the rewards.json dump, caching it for the process lifetime."""
@@ -1606,14 +1717,26 @@ def ranking_record(row, position=0, name="", continental_position=0):
             "continental_position": str(continental_position or "-"), "title": title}
 
 
+_leaderboards = {}      # { (season, continent): (until when it is good enough, rows) }
+LEADERBOARD_SECONDS = 5
+
+
+def leaderboard(season, continent=None):
+    until, rows = _leaderboards.get((int(season), continent), (0, None))
+    if time.time() >= until:
+        rows = _db.leaderboard(season, continent)
+        _leaderboards[int(season), continent] = time.time() + LEADERBOARD_SECONDS, rows
+    return rows
+
+
 def ranking_position(season, uid):
-    return next((r["position"] for r in _db.leaderboard(season) if r["user_id"] == int(uid)), 0)
+    return next((r["position"] for r in leaderboard(season) if r["user_id"] == int(uid)), 0)
 
 
 def own_ranking_record(row):
     """The bottom row of the leaderboard: also with the position in the player's region."""
     uid, season = row["user_id"], row["season"]
-    regional = next((r["position"] for r in _db.leaderboard(season, load_data(uid).get("continent", "Unknown"))
+    regional = next((r["position"] for r in leaderboard(season, load_data(uid).get("continent", "Unknown"))
                      if r["user_id"] == uid), 0)
     user = _db.get_user_by_id(uid)
     return ranking_record(row, ranking_position(season, uid), user["username"] if user else "", regional)
@@ -1723,9 +1846,100 @@ def trigger_broker(payload, data):
 TEMPORARY_ID = re.compile(r"(?<=/users/)\d+(?=/(?:cards/)?public(?:\?|$))|(?<=[?&]ids=)\d+(?=&|$)|(?<=/friends/)\d+(?=\?|$)")
 
 
-class GwentHandler(BaseHTTPRequestHandler):
-    timeout = 60    # for each read, so that a silent connection doesn't keep its thread
+class Door:
+    """How fast players are let in. To start the game takes 25 requests, but to play takes few, so in a rush
+    the server makes newcomers wait instead of everybody. The launcher asks again by itself. What somebody
+    who is let in has the server do comes only seconds later. That's why their number is limited, and the
+    limit follows the delay of all requests."""
+    MOST, LEAST = 8.0, 0.3      # players per second
 
+    def __init__(self):
+        self.lock, self.rate, self.places, self.last = threading.Lock(), self.MOST, self.MOST, time.monotonic()
+
+    def lets_in(self, delay, now=None):
+        with self.lock:
+            now = now or time.monotonic()
+            passed, self.last = now - self.last, now
+            if delay > 0.5:
+                self.rate = max(self.LEAST, self.rate * 0.85 ** passed)
+            elif delay < 0.2:
+                self.rate = min(self.MOST, self.rate + 0.03 * passed)
+            self.places = min(self.MOST, self.places + self.rate * passed)
+            if self.places < 1:
+                return False
+            self.places -= 1
+            return True
+
+
+class RequestHandler(BaseHTTPRequestHandler):
+    """Every connection has a thread, but only a few of them work at a time. If hundreds did, Python would
+    be busy with switching between them. Reading and sending is done outside of that, so that a player
+    with a slow connection holds up nobody."""
+    timeout = 60    # for each read, so that a silent connection doesn't keep its thread
+    WORKING = threading.BoundedSemaphore(8)
+    working = False
+    delay = 0.0     # how many seconds requests wait for their turn at the moment, smoothed
+    door = Door()
+    important = False   # doesn't wait for its turn
+
+    def setup(self):
+        super().setup()
+        self.network, self.wfile, self.connection_file = self.wfile, io.BytesIO(), self.rfile
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if self.headers.get("Expect", "").lower() == "100-continue":
+            self.network.write(b"HTTP/1.1 100 Continue\r\n\r\n")      # the game would wait a second for it
+        self.rfile = io.BytesIO(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        if self.important:
+            return True
+        came = time.monotonic()
+        self.WORKING.acquire()
+        self.working = True
+        waited = time.monotonic() - came
+        RequestHandler.delay += (waited - RequestHandler.delay) / 10
+        # With many of those, the server would only work for players who have given up.
+        return waited < 3 or not self.has_left()
+
+    def has_left(self):
+        """Whether the other side has closed the connection already."""
+        if isinstance(self.connection, ssl.SSLSocket):
+            return False        # from nginx on this machine
+        self.connection.settimeout(0)
+        try:
+            return self.connection.recv(1, socket.MSG_PEEK) == b""
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+        finally:
+            self.connection.settimeout(self.timeout)
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        finally:
+            if self.working:
+                self.working = False
+                self.WORKING.release()
+
+    def finish(self):
+        try:
+            self.network.write(self.wfile.getvalue())
+        finally:
+            self.connection_file.close()
+            self.network.close()
+
+    def full(self):
+        """Answers that there is no room at the moment, if that's so."""
+        if self.door.lets_in(self.delay):
+            return False
+        self.send_json({"error": "Very many players want to play right now. Try again in a minute"}, status=503)
+        return True
+
+
+class GwentHandler(RequestHandler):
     new_launcher = False    # this route is the one of launchers up to v1.0.3
 
     def match_address(self, lobby):
@@ -1756,11 +1970,20 @@ class GwentHandler(BaseHTTPRequestHandler):
         print(f"{self.command} {self.path} - {args[0]}")
 
     def send_json(self, obj, status=200):
-        body = json.dumps(obj).encode()
+        self.send_text(json.dumps(obj), status)
+
+    def send_text(self, text, status=200, zipped=None):
+        """JSON that is text already. zipped: the same compressed, if that is there already."""
+        body = text.encode()
         if self.hidden_id:
             body = body.replace(*self.hidden_id)
+        small = len(body) > 2000 and "gzip" in self.headers.get("Accept-Encoding", "")
+        if small:
+            body = zipped or gzip.compress(body, 1)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        if small:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", len(body))
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
         self.end_headers()
@@ -1921,14 +2144,8 @@ class GwentHandler(BaseHTTPRequestHandler):
             file = os.path.join(STATIC_DIR, *name.split("/"))
             if ".." in name or not os.path.isfile(file):
                 break
-            with open(file, "rb") as f:
-                body = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", len(body))
-            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-            self.end_headers()
-            self.wfile.write(body)
+            with open(file, encoding="utf-8") as f:
+                self.send_text(f.read())
             return True
         return False
 
@@ -1938,15 +2155,20 @@ class GwentHandler(BaseHTTPRequestHandler):
         if self.send_static(path):
             return
         uid = _extract_user_id(path)
+
+        # ---- Who is online (launcher) ----
+        if path == "/online":
+            players = online_players()
+            first = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("first")
+            if first:       # the launcher has no room for more; whoever is searching comes first
+                players = sorted(players, key=lambda p: not p["status"].startswith("searching"))[:int(first[0])]
+            self.send_json({"players": players, "count": len(online_players()), "searching": searching_players()})
+            return
+
         data = load_data(uid)
 
         # NOTE: More specific routes must come before less specific ones.
         # e.g. /cards/public before /cards, /public (host-aware) before generic /public
-
-        # ---- Who is online (launcher) ----
-        if path == "/online":
-            self.send_json({"players": online_players(), "searching": searching_players()})
-            return
 
         # ---- Settings of this server (mod) ----
         if path == "/settings":
@@ -2079,29 +2301,7 @@ class GwentHandler(BaseHTTPRequestHandler):
         # ---- Cards ----
         # /users/{id}/cards/public  — MUST be before /users/{id}/cards
         if re.match(r"^/users/\d+/cards/public$", path):
-            load_card_pool()  # ensure _faction_map is populated
-
-            faction_keys = ["Neutral", "Monster", "Nilfgaard", "NorthernKingdom", "Scoiatael", "Skellige"]
-            any_counts         = {k: 0 for k in faction_keys}
-            non_premium_counts = {k: 0 for k in faction_keys}
-            premium_counts     = {k: 0 for k in faction_keys}
-
-            # The game works out the maximum itself (875 with the original cards): three
-            # of each bronze card and one of every other. So only copies that fit into
-            # a deck count, no matter whether they are premium.
-            copies = {}
-            for card in data["cards"]:
-                template_id, version = divmod(card["card_definition"]["id"], 100)
-                copies.setdefault(template_id, [0, 0])[version == 1] += 1
-            for template_id, (normal, premium) in copies.items():
-                faction_str = FACTION_INT_TO_GOG.get(_faction_map.get(template_id))
-                if faction_str is None:
-                    continue
-                usable = 3 if _tier_map[template_id] == 2 else 1
-                any_counts[faction_str] += min(usable, normal + premium)
-                non_premium_counts[faction_str] += min(usable, normal)
-                premium_counts[faction_str] += min(usable, premium)
-
+            any_counts, non_premium_counts, premium_counts = collection_counts(uid, data)
             favourite_card_id = data.get("favourite_card_id", 11210101)
             favourite_faction_id = data.get("favourite_faction") or "Neutral"
             self.send_json({
@@ -2115,7 +2315,12 @@ class GwentHandler(BaseHTTPRequestHandler):
             })
 
         elif re.match(r"^/users/\d+/cards$", path):
-            self.send_json(self.collection_response(data["cards"]))
+            if USE_SQLITE and data.cards_text is not None:      # as it is in the database
+                empty = json.dumps(self.collection_response([])).replace('"total_count": 0', '"total_count": %d'
+                                                                        % data.cards_text.count('"card_definition": '))
+                self.send_text(empty.replace('"items": []', '"items": ' + data.cards_text, 1))
+            else:
+                self.send_json(self.collection_response(data["cards"]))
 
         # ---- Decks ----
         elif re.match(r"^/users/\d+/decks$", path):
@@ -2129,8 +2334,9 @@ class GwentHandler(BaseHTTPRequestHandler):
                 if cid in deltas:
                     c["amount"] = max(0, c["amount"] + deltas[cid])
             # Reset this user's deltas
-            session_currency_deltas[str(uid) if uid else "default"] = {1: 0, 2: 0, 3: 0}
-            save_data(data, uid)
+            if any(deltas.values()):
+                session_currency_deltas[str(uid) if uid else "default"] = {1: 0, 2: 0, 3: 0}
+                save_data(data, uid)
             self.send_json(self.collection_response(data["currencies"]))
 
         # ---- Shop ----
@@ -2266,7 +2472,7 @@ class GwentHandler(BaseHTTPRequestHandler):
             qs = parse_qs(urlparse(self.path).query)
             number = lambda key, default: max(1, int(qs.get(key, [default])[0]))
             limit, page = number("limit", 100), number("page", 1)
-            rows = _db.leaderboard(path.split("/")[2], qs.get("continent", [None])[0])
+            rows = leaderboard(path.split("/")[2], qs.get("continent", [None])[0])
             shown = rows[(page - 1) * limit:page * limit]
             self.send_json({"items": [ranking_record(r, r["position"], r["username"]) for r in shown],
                             "total_count": len(rows), "limit": limit, "page_token": str(page),
@@ -2511,13 +2717,7 @@ class GwentHandler(BaseHTTPRequestHandler):
             return
 
         elif re.match(r"^/rewards$", path):
-            dump = load_rewards_dump()
-            # The original ranked rewards belong to the seasons of 2017 and 2018.
-            items = [r for r in dump["items"]
-                     if r.get("event_type") not in ("rank_up", "season_end", "season_end_elite_vanity")]
-            for season in known_seasons():
-                items += seasons.reward_definitions(season, dump["items"])
-            self.send_json({**dump, "items": items, "total_count": len(items)})
+            self.send_text(*reward_table(tuple(known_seasons())))
 
         # ---- Debug: grant all cards ----
         elif re.match(r"^/debug/grant_all_cards$", path):
@@ -2673,6 +2873,9 @@ class GwentHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         raw_body = self.rfile.read(length) if length else b""
 
+        if path in ("/register", "/login") and self.full():
+            return
+
         # ---- User registration (handled before uid/data parsing) ----
         if path == "/register":
             try:
@@ -2699,9 +2902,7 @@ class GwentHandler(BaseHTTPRequestHandler):
                     "created_date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
                     "avatar_image_id": ""
                 }
-                if USE_SQLITE:
-                    _db.save_user(new_user)
-                else:
+                if not USE_SQLITE:
                     users.append(new_user)
                     lock = _get_user_lock("users_json")
                     with lock:
@@ -2711,40 +2912,13 @@ class GwentHandler(BaseHTTPRequestHandler):
                 data = load_data(str(new_id))
                 data["inventory"] = {str(TICKET): 1}    # one Arena run for free, as in the original
                 # Full collection option: grant all cards + max currencies
-                full_collection = body.get("full_collection", False)
-                if not full_collection:
+                full_collection_wanted = body.get("full_collection", False)
+                if not full_collection_wanted:
                     data["ranked_items"] = []
-                    save_data(data, str(new_id))
                 else:
-                    pool = load_card_pool()
-                    from collections import Counter
-                    existing_counts = Counter(c["card_definition"]["id"] for c in data["cards"])
-                    new_cards = []
-                    def _add_card(template_id, rarity, premium, copies=1):
-                        full_id = template_id * 100 + (1 if premium else 0)
-                        have = existing_counts[full_id]
-                        for _ in range(max(0, copies - have)):
-                            cid = data["next_card_id"]
-                            data["next_card_id"] += 1
-                            new_cards.append({
-                                "id": cid,
-                                "card_definition": {
-                                    "id": full_id,
-                                    "card_template_id": template_id,
-                                    "rarity": rarity,
-                                    "premium": premium,
-                                    "is_deleted": False
-                                },
-                                "state": "New"
-                            })
-                            existing_counts[full_id] += 1
-                    for rarity, template_ids in pool.items():
-                        is_bronze = rarity in (1, 2)
-                        copies = 3 if is_bronze else 1
-                        for template_id in template_ids:
-                            _add_card(template_id, rarity, premium=False, copies=copies)
-                            _add_card(template_id, rarity, premium=True, copies=copies)
-                    data["cards"].extend(new_cards)
+                    new_cards, text = full_collection(tuple((rarity, tuple(ids)) for rarity, ids in load_card_pool().items()))
+                    data["cards"] = new_cards
+                    data["next_card_id"] += len(new_cards)
                     # Max currencies
                     for cur in data.get("currencies", []):
                         cur["amount"] = 99999
@@ -2754,9 +2928,14 @@ class GwentHandler(BaseHTTPRequestHandler):
                     if not data.get("decks"):
                         data["decks"] = make_starter_decks(data["cards"], new_id)
                     seeded = len(data["decks"])
-                    save_data(data, str(new_id))
                     print(f"[REGISTER] Granted {len(new_cards)} cards + max currencies + {seeded} starter decks to {username!r}")
-                print(f"[REGISTER] New user: id={new_id} username={username!r} full_collection={full_collection}")
+                # Both at once: without its cards, an account would only keep its name from being used.
+                if USE_SQLITE:
+                    _db.save_user(new_user, commit=False)
+                    if full_collection_wanted:
+                        data.cards_text = text
+                save_data(data, str(new_id))
+                print(f"[REGISTER] New user: id={new_id} username={username!r} full_collection={full_collection_wanted}")
                 self.send_json({
                     "id": new_id,
                     "username": username,
@@ -2765,6 +2944,8 @@ class GwentHandler(BaseHTTPRequestHandler):
                     "message": "Registration successful. Use this info to configure your client."
                 }, status=201)
             except Exception as e:
+                if USE_SQLITE:
+                    _db.rollback()
                 print(f"[REGISTER] Error: {e}")
                 import traceback; traceback.print_exc()
                 self.send_json({"error": str(e)}, status=500)
@@ -2779,6 +2960,7 @@ class GwentHandler(BaseHTTPRequestHandler):
             delivered = bool(user and text and is_online(to) and _friends.get(user["id"], {}).get(to) == 2)
             if delivered:
                 _chat.setdefault(to, collections.deque(maxlen=50)).append({"from": str(user["id"]), "text": text})
+                _chatting[to] = _chatting[user["id"]] = time.time() + 120
             self.send_json({"delivered": delivered})
             return
 
@@ -3131,8 +3313,9 @@ class GwentHandler(BaseHTTPRequestHandler):
 
         # The mod tells the player's country when signing in; only the continent is kept
         elif re.match(r"^/users/\d+/region$", path):
-            data["continent"] = continent_of(str(body.get("country", "")))
-            save_data(data, uid)
+            if data.get("continent") != continent_of(str(body.get("country", ""))):
+                data["continent"] = continent_of(str(body.get("country", "")))
+                save_data(data, uid)
             self.send_json({"continent": data["continent"]})
 
         # Quests — give up the Arena run. It is paid for the wins so far.
@@ -3198,6 +3381,8 @@ class GwentHandler(BaseHTTPRequestHandler):
                     "created": time.time(),
                     "last_poll": time.time(),
                 }
+                for old in [i for i, t in _mm_tickets.items() if time.time() - t["last_poll"] > 3600]:
+                    _mm_lobbies.pop(_mm_tickets.pop(old).get("lobby_id"), None)
                 _mm_tickets[ticket_id] = ticket
 
                 pair_if_possible(ticket)
@@ -3606,7 +3791,9 @@ def _pairing(user_id, game_id):
 
 
 # ── Internal game-finish handler (plain HTTP on port 8444, called by relay.py) ──
-class InternalHandler(BaseHTTPRequestHandler):
+class InternalHandler(RequestHandler):
+    important = True    # results of matches, from relay.py
+
     def log_message(self, format, *args):
         pass  # suppress access log
 
@@ -3676,15 +3863,18 @@ class InternalHandler(BaseHTTPRequestHandler):
                 "pending_list": ",".join(str(fid) for fid, st in fmap.items() if st == 3),
                 # How many others are in the game, even those who don't want to be listed,
                 # and whether this player is.
-                "online": str(sum(uid != target_id and is_online(uid) for uid in list(_last_seen))),
+                "online": str(len(online_ids() - {target_id})),
                 "visible": str(public_info(target_id)[0]).lower(),
             }
+            pause = poll_pause(target_id)
+            if pause > 2:
+                rev["pause"] = str(pause)
             searching = searching_players(target_id)
             if searching:
                 rev["searching"] = json.dumps(searching)
             if target_id in _chat:
                 rev["chat"] = json.dumps(list(_chat.pop(target_id)))
-            _last_seen[target_id] = __import__("time").time()
+            _last_seen[target_id] = time.time() + pause - 2     # nobody disappears while waiting as told
             if queue:
                 inv = dict(queue.pop(0))
                 if inv["inv_id"] == NOTICE_ID:
@@ -3786,8 +3976,35 @@ class InternalHandler(BaseHTTPRequestHandler):
 import threading as _threading
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
+    """Every connection has a thread to itself, but one that is done takes the next connection. To make
+    a new one for each request would cost more than most requests do."""
     daemon_threads = True
-    request_queue_size = 128
+    request_queue_size = 1024
+    KEEP = 32       # so many wait for more; there can be more at work
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.waiting, self.counting, self.jobs = 0, threading.Lock(), queue.SimpleQueue()
+
+    def process_request(self, request, client_address):
+        with self.counting:
+            is_free = self.waiting > 0
+            self.waiting -= is_free
+        if is_free:
+            self.jobs.put((request, client_address))
+        else:
+            threading.Thread(target=self.work, args=(request, client_address), daemon=True).start()
+
+    def work(self, request, client_address):
+        while True:
+            self.process_request_thread(request, client_address)
+            if USE_SQLITE:
+                _db.release()
+            with self.counting:
+                if self.waiting >= self.KEEP:
+                    return
+                self.waiting += 1
+            request, client_address = self.jobs.get()
 
     def handle_error(self, request, client_address):
         error = sys.exc_info()[1]
@@ -3796,13 +4013,15 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
         else:
             super().handle_error(request, client_address)
 
-class _ThreadedInternalServer(socketserver.ThreadingMixIn, HTTPServer):
-    daemon_threads = True
+class _ThreadedInternalServer(ThreadedHTTPServer):
+    """8447 and 8444"""
 
 
 class InviteHandler(InternalHandler):
     """The part of InternalHandler that players' clients need. Port 8447 is open
     to the internet, so everything else (match results!) stays on 8444."""
+    important = False
+
     def _allowed(self):
         if self.path.startswith(("/internal/game_invitations/", "/internal/friends_rev/")):
             return True
