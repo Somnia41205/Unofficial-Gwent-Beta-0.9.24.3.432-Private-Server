@@ -35,7 +35,8 @@ real matches against other people.
 - **Challenges:** the 30 original leader challenges, with their leader cards and other rewards.
 - **The Midwinter Hunt:** the original holiday event, every winter from 19 December to
   9 January. Six matches with Geralt, Djenge Frett and the Phoenix, with an expert mode and
-  the original rewards, including the Phoenix avatar.
+  the original rewards, including the Phoenix avatar. To play it at any time, set
+  **Midwinter Hunt** to **All year** in the game's settings, under **General**.
 - **Buy and open kegs** to expand your collection.
 - **Buy meteorite powder** with ore.
 - **See who is online** in the launcher, and hide yourself if you like.

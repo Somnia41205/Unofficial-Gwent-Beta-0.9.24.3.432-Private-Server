@@ -533,7 +533,7 @@ class Ranked(Base):
                 f.write(text)
         self.addCleanup(lambda: os.remove(os.path.join(_tmp.name, "settings.json")))
         self.join()
-        self.assertEqual(call(DIRECT + "/settings")[1], {"ranked_ai": True, "holiday": server.running_holiday()})
+        self.assertEqual(call(DIRECT + "/settings")[1], {"ranked_ai": True, "holiday": server.holiday_season()})
         self.play(40)
         settings('{"ranked_ai": false}')
         self.assertIs(call(DIRECT + "/settings")[1]["ranked_ai"], False)
@@ -969,10 +969,11 @@ class Holidays(Base):
     def test_every_winter(self):
         def at(setting, *date):
             with unittest.mock.patch.object(server, "server_setting", lambda name: setting):
-                return server.running_holiday(datetime(*date, tzinfo=timezone.utc))
+                return server.holiday_season(datetime(*date, tzinfo=timezone.utc))
         winter = {"id": "holiday_03", "start": "2026-12-19T00:00:00+00:00", "end": "2027-01-09T13:00:00+00:00"}
+        following = {"id": "holiday_03", "start": "2027-12-19T00:00:00+00:00", "end": "2028-01-09T13:00:00+00:00"}
         self.assertEqual([at("season", *d) for d in ((2026, 12, 18, 23), (2026, 12, 19), (2027, 1, 9, 12), (2027, 1, 9, 13), (2026, 7, 1))],
-                         [None, winter, winter, None, None])
+                         [winter, winter, winter, following, winter])
         self.assertEqual(at("always", 2026, 7, 1), {"id": "holiday_03", "start": "2026-06-30T00:00:00+00:00", "end": "2027-01-09T13:00:00+00:00"})
         self.assertIsNone(at("off", 2026, 12, 24))
 

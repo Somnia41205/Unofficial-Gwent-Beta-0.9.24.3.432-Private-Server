@@ -793,16 +793,17 @@ def server_setting(name):
     return DEFAULT_SETTINGS[name]
 
 
-def running_holiday(now=None):
-    """The holiday event that runs now, as {"id", "start", "end"}, or None. Like in 2017
-    and 2018, the Midwinter Hunt lasts from 19 December to 9 January, 13:00 UTC."""
+def holiday_season(now=None):
+    """This or the next season of the holiday event, as {"id", "start", "end"}, or None for
+    never. Like in 2017 and 2018, the Midwinter Hunt lasts from 19 December to 9 January,
+    13:00 UTC. Players can also switch it on for the rest of the year, in their settings."""
     setting = server_setting("holiday")
     now = now or datetime.now(timezone.utc)
     end = datetime(now.year, 1, 9, 13, tzinfo=timezone.utc)
     if now >= end:
         end = end.replace(year=now.year + 1)
     start = now - timedelta(days=1) if setting == "always" else datetime(end.year - 1, 12, 19, tzinfo=timezone.utc)
-    if setting == "off" or now < start:
+    if setting == "off":
         return None
     return {"id": "holiday_03", "start": start.isoformat(), "end": end.isoformat()}
 
@@ -1766,7 +1767,7 @@ class GwentHandler(BaseHTTPRequestHandler):
 
         # ---- Settings of this server (mod) ----
         if path == "/settings":
-            self.send_json({"ranked_ai": server_setting("ranked_ai"), "holiday": running_holiday()})
+            self.send_json({"ranked_ai": server_setting("ranked_ai"), "holiday": holiday_season()})
             return
 
         # ---- GOG Auth API (auth.gog.com) ----
