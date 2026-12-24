@@ -38,7 +38,7 @@ This is new in 2.0, so let us know on Discord if something doesn't work. The old
 
 ## Problems
 
-- **Anything not listed here:** click **Copy report** and paste it on [Discord](https://discord.gg/vQJKnxKXG). It doesn't contain your sign-in code.
+- **Anything not listed here:** click **Copy report** and paste it on [Discord](https://discord.gg/vNwjyqMYhd). It doesn't contain your sign-in code.
 - **"No answer from the server":** the server is offline, or your connection has a problem. If others can play, restart your router, even if most
   websites work. On a friend's server, check the address and that it's running.
 - **"You're in line":** lots of players at once. Leave the launcher open and it starts by itself.

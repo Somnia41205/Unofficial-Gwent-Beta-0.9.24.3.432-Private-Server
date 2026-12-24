@@ -11,7 +11,7 @@ A mod connects the game to a private server that replaces the now-defunct one. T
 See the [**Player Guide**](docs/PLAYER_GUIDE.md) for a walkthrough, [**Features**](docs/FEATURES.md) for what's available and the
 [**Changelog**](CHANGELOG.md) for what's new.
 
-Join the Discord server to find games at https://discord.gg/vQJKnxKXG
+Join the Discord server to find games at https://discord.gg/vNwjyqMYhd
 
 ## Host your own server
 

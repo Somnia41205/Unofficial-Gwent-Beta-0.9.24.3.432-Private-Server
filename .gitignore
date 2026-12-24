@@ -20,3 +20,6 @@ deploy/static/users/_gog_request_id=afd981df8ddffb1b&ids=50069134988124048.json
 # --- TLS: every machine generates its own (local_trust.py). Never commit keys. ---
 *.key
 fake.crt
+
+# --- Made by release.py, copied to the server by hand ---
+deploy/static/update.json
