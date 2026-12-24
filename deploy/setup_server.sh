@@ -24,7 +24,12 @@ for f in $PROGRAMS static; do [ -e "$SRC/$f" ] || fail "$f is missing next to th
 
 echo "[1/6] Packages"
 # Before version 10, websockets doesn't work with Python 3.10. Ubuntu 22.04 has just this combination.
-websockets_ok() { python3 -c "import sys, websockets; sys.exit(int(websockets.__version__.split('.')[0]) < 10)" 2>/dev/null; }
+# It is looked for as the user the server runs as, who may have an own version.
+websockets_ok() {
+    local as=""
+    ! id -u gwent &>/dev/null || as="runuser -u gwent -- env HOME=$DIR"
+    $as python3 -c "import sys, websockets; sys.exit(int(websockets.__version__.split('.')[0]) < 10)" 2>/dev/null
+}
 if ! { command -v nginx && command -v openssl && command -v curl && websockets_ok; } >/dev/null; then
     apt-get update -qq
     apt-get install -y -qq python3 python3-websockets nginx openssl curl
@@ -160,7 +165,15 @@ else
     echo "WARNING: nginx doesn't accept the new configuration, so it keeps the old one."
 fi
 
-if curl -skf -m 5 --resolve seawolf-inventory.gog.com:443:127.0.0.1 https://seawolf-inventory.gog.com/item_definitions | grep -q '"Arena Ticket"'; then
+old_launchers_work() {      # nginx needs a moment to change over
+    for i in $(seq 10); do
+        curl -skf -m 5 --resolve seawolf-inventory.gog.com:443:127.0.0.1 https://seawolf-inventory.gog.com/item_definitions |
+            grep '"Arena Ticket"' >/dev/null && return 0
+        sleep 1
+    done
+    return 1
+}
+if old_launchers_work; then
     echo "Launchers up to v1.0.3: yes"
 else
     echo "Launchers up to v1.0.3: NO. Does one of these files still have an older configuration?"

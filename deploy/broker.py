@@ -871,6 +871,15 @@ def notification_trigger_server():
             conn.close()
 
 
+def notice_when_gone(conn):
+    """A PC that goes to sleep or loses the network doesn't say goodbye. Its connection would stay
+    forever; this way it ends after two minutes without a sign of life."""
+    conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for option, value in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 20), ("TCP_KEEPCNT", 3)):
+        if hasattr(socket, option):
+            conn.setsockopt(socket.IPPROTO_TCP, getattr(socket, option), value)
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
@@ -884,4 +893,5 @@ if __name__ == "__main__":
 
     while True:
         conn, addr = broker_sock.accept()
+        notice_when_gone(conn)
         threading.Thread(target=handle_client, args=(conn, addr), daemon=True).start()

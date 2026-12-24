@@ -1545,6 +1545,15 @@ class Broker(unittest.TestCase):
     ORE = {"currencies": [{"id": 1, "amount": 100}], "items": [], "cards": []}
     KEG = {"currencies": [], "items": [{"id": 9, "item_def_id": 1}], "cards": []}
 
+    def test_dead_connections_end(self):
+        with socket.create_server(("127.0.0.1", 0)) as listener, socket.create_connection(listener.getsockname()):
+            conn, _ = listener.accept()
+            with conn:
+                broker.notice_when_gone(conn)
+                self.assertTrue(conn.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE))
+                if hasattr(socket, "TCP_KEEPIDLE"):
+                    self.assertEqual(conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE), 60)
+
     def push(self, **extra):
         out = []
         broker.push_notification = lambda n, target_user_id=None: out.append(n)
