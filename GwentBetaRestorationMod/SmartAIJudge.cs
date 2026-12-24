@@ -8,7 +8,7 @@ namespace GwentBetaRestorationMod.Network
     /// <summary>What a player can see of a position, as numbers and card lists.</summary>
     internal sealed class Position
     {
-        internal const int Numbers = 64;
+        internal const int Numbers = 68;
         internal const int Lists = 7; // hand, own deck, own board, their board, own graveyard, their graveyard, their known hand
         internal readonly float[] X = new float[Numbers];
         internal readonly List<int>[] Cards = new List<int>[Lists];
@@ -39,6 +39,9 @@ namespace GwentBetaRestorationMod.Network
             X[60] = Cards[0].Count - hand.Cards.Count; X[61] = Cards[6].Count - seen;       // leaders still to come
             Location deck = board.GetLocation(me, ELocation.Deck);
             foreach (Card card in deck.Cards) Cards[1].Add(card.Template.Id);
+            // cards that grew before they were played, such as Nekkers in the deck; what the opponent's hidden cards did stays unknown
+            X[64] = Grown(hand.Cards) / 10f; X[65] = Grown(deck.Cards) / 15f;
+            X[66] = Grown(board.GetBoardSide(me).Graveyard.Cards) / 15f; X[67] = Grown(board.GetBoardSide(his.Id).Graveyard.Cards) / 15f;
             int n = hand.Cards.Count, m = theirs.Cards.Count;
             X[12] = n / 10f; X[13] = m / 10f; X[14] = (n - m) / 5f;
             X[15] = deck.Cards.Count / 20f; X[16] = board.GetLocation(his.Id, ELocation.Deck).Cards.Count / 20f;
@@ -78,6 +81,13 @@ namespace GwentBetaRestorationMod.Network
         private static bool Lasting(CardAbility ability)
         {
             return ability != null && (ability.PassiveTriggers.Count > 0 || ability.TimerTriggered != null || ability.KilledTrigger != null);
+        }
+
+        private static int Grown(List<Card> cards)
+        {
+            int sum = 0;
+            foreach (Card card in cards) if (card.Template.Type == ECardType.Unit) sum += card.Power - card.Template.Power;
+            return sum;
         }
 
         private static void Leader(BoardManager board, EPlayerId player, List<int> cards)

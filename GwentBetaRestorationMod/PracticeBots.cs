@@ -15,11 +15,11 @@ namespace GwentBetaRestorationMod.PracticeAI
             return difficulty == 0 ? null : SmartAILevel.Of(Skill[difficulty]);
         }
 
-        // name, avatar, deck
+        // name, avatar, deck, and what the list calls it
         private static readonly string[] Bots = {
-            "Imlerith|40003|Wild Hunt", "Regis|45010|Vampires", "Letho|40142|Alchemy", "Yennefer|40006|Assimilate",
-            "Vernon Roche|40141|Henselt", "Radovid|40140|Witch Hunt", "Dandelion|40002|Machines", "Zoltan|40130|Dwarves",
-            "Iorveth|40004|Ambush", "Francesca|40150|Swap Elves", "Bran|40151|Greatswords", "Ciri|40120|Queensguard" };
+            "Imlerith|40003|Eredin Sabbath|Sabbath", "Regis|45010|Unseen Elder Vampire|Vampires", "Letho|40142|Calveit Alchemy|Alchemy", "Yennefer|40006|Voorhis Reveal|Reveal",
+            "Vernon Roche|40141|Foltest Stripes|Stripes", "Radovid|40140|Radovid Shupe|Shupe", "Dandelion|40002|Henselt Midrange|Midrange", "Zoltan|40130|Brouver Dwarves|Dwarves",
+            "Iorveth|40004|Eithne Elves|Elves", "Francesca|40150|Francesca Elf Swap|Elf Swap", "Bran|40151|Bran Ships|Ships", "Ciri|40120|Crach Nova Olaf|Nova Olaf" };
 
         internal static readonly List<PracticeOpponents.OpponentEntry> All = Create();
 
@@ -34,7 +34,7 @@ namespace GwentBetaRestorationMod.PracticeAI
                 BattleDeck cards = SmartAIDecks.Get(number);
                 PracticeOpponents.DeckEntry deck = new PracticeOpponents.DeckEntry
                 {
-                    name = bot[2],
+                    name = bot[3],
                     faction_id = (int)cards.FactionId,
                     leader = new PracticeOpponents.CardEntry { template_id = cards.Leader.TemplateId, count = 1 },
                     cards = new List<PracticeOpponents.CardEntry>()

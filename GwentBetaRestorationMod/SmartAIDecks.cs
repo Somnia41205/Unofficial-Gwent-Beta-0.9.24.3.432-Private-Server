@@ -16,7 +16,7 @@ namespace GwentBetaRestorationMod.Network
             foreach (string line in Lines)
             {
                 List<int> cards = new List<int>();
-                foreach (string entry in line.Substring(line.IndexOf('|') + 1).Split(' '))
+                foreach (string entry in line.Substring(line.LastIndexOf('|') + 1).Split(' '))
                 {
                     string[] card = entry.Split('x');
                     for (int i = card.Length == 1 ? 1 : int.Parse(card[1]); i > 0; i--) cards.Add(int.Parse(card[0]));
@@ -26,7 +26,6 @@ namespace GwentBetaRestorationMod.Network
             return decks;
         }
 
-        internal static int Count { get { return Played; } }
         internal static string Name(int deck) { return Lines[deck].Substring(0, Lines[deck].IndexOf('|')); }
 
         internal static BattleDeck Get(int deck)
@@ -37,12 +36,26 @@ namespace GwentBetaRestorationMod.Network
             return new BattleDeck((EFactionId)0, new CardDefinition(known[0], false), cards, Name(deck));
         }
 
-        /// <summary>A deck for a player met online; beginners often still use simpler ones.</summary>
+        /// <summary>
+        /// A deck for a player met online, rank 0 to 21. The best mostly play what won tournaments, beginners the
+        /// game's own simple decks, and everybody in between something of about their level.
+        /// </summary>
         internal static BattleDeck For(int rank, Random random)
         {
-            bool simple = random.NextDouble() < 0.6 - rank * 0.05;
-            return Get(simple ? random.Next(Played, Lines.Length) : random.Next(Played));
+            double[] chance = new double[Lines.Length];
+            double sum = 0;
+            for (int i = 0; i < Lines.Length; i++)
+            {
+                double off = (1 - Tier(i) / 5.0 - rank / 21.0) / 0.4;
+                sum += chance[i] = Math.Exp(-off * off);
+            }
+            double pick = random.NextDouble() * sum;
+            int deck = 0;
+            while (deck < Lines.Length - 1 && (pick -= chance[deck]) > 0) deck++;
+            return Get(deck);
         }
+
+        private static int Tier(int deck) { return Lines[deck][Lines[deck].IndexOf('|') + 1] - '0'; }
 
         internal static List<int> Guess(GameController game, EFactionId faction, int leader, List<int> seen, int count, Random random)
         {
