@@ -45,11 +45,9 @@ import collections
 import http.client
 import json
 import logging
-import os
 import socket as _socket
 import struct
 import sys
-import tempfile
 import time
 
 logging.basicConfig(
@@ -158,105 +156,6 @@ PLAYER_ID_NAMES = {
 }
 
 
-def load_battle_deck_json(data_json_path: str):
-    """Read data.json and return BattleDeck JSON string for the current deck.
-    Returns None if no deck found or resolution fails.
-
-    BattleDeck format expected by BattleSetupFactory:
-      { "FactionId": "NorthernKingdom",
-        "Leader": {"TemplateId": 201595, "Premium": true},
-        "Cards": [{"TemplateId": ..., "Premium": ...}, ...],
-        "Name": "Cursed" }
-
-    The first card in user_cards is treated as the leader (per game client convention).
-    """
-    try:
-        with open(data_json_path, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception as e:
-        log.warning("load_battle_deck_json: could not read %s: %s", data_json_path, e)
-        return None
-
-    # Build instance_id -> card_definition lookup
-    card_map = {
-        c["id"]: c["card_definition"]
-        for c in data.get("cards", [])
-        if c.get("card_definition")
-    }
-
-    # Find the current (active) deck — fall back to first deck
-    decks = data.get("decks", [])
-    if not decks:
-        log.warning("load_battle_deck_json: no decks in data.json")
-        return None
-    current_deck = next((d for d in decks if d.get("is_current")), decks[0])
-
-    # data.json sometimes uses "NorthernKingdom(s)" but the C# EFactionId enum
-    # only has "NorthernRealms". Map any non-canonical strings to the enum values.
-    FACTION_ALIASES = {
-        "northernkingdom": "NorthernRealms",
-        "northernkingdoms": "NorthernRealms",
-        "northern_kingdom": "NorthernRealms",
-        "northern_kingdoms": "NorthernRealms",
-        "northernrealm": "NorthernRealms",
-        "northernrealms": "NorthernRealms",
-        "neutral": "Neutral",
-        "monsters": "Monsters",
-        "monster": "Monsters",
-        "nilfgaard": "Nilfgaard",
-        "scoiatael": "Scoiatael",
-        "skellige": "Skellige",
-    }
-
-    def normalize_faction(raw):
-        if not raw:
-            return "Neutral"
-        key = raw.replace(" ", "").replace("-", "").lower()
-        return FACTION_ALIASES.get(key, raw)
-
-    user_cards = current_deck.get("user_cards", [])
-    leader = None
-    cards = []
-    for i, uc in enumerate(user_cards):
-        card_def = card_map.get(uc["id"])
-        if not card_def:
-            log.debug("load_battle_deck_json: instance id %d not found in card pool", uc["id"])
-            continue
-        entry = {"TemplateId": card_def["card_template_id"], "Premium": bool(card_def.get("premium", False))}
-        if i == 0:
-            leader = entry
-        else:
-            cards.append(entry)
-
-    if leader is None:
-        log.warning("load_battle_deck_json: could not resolve leader card")
-        return None
-
-    battle_deck = {
-        "FactionId": normalize_faction(current_deck.get("faction")),
-        "Leader": leader,
-        "Cards": cards,
-        "Name": current_deck.get("name", "Deck"),
-    }
-    result = json.dumps(battle_deck, separators=(",", ":"))
-    log.info("load_battle_deck_json: resolved deck '%s' faction=%s leader=%d cards=%d",
-             battle_deck["Name"], battle_deck["FactionId"], leader["TemplateId"], len(cards))
-    return result
-
-
-# Path to server data.json (same directory as this script)
-_DATA_JSON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.json")
-# Cached BattleDeck JSON string (loaded once at startup, refreshed per session if None)
-_CACHED_BATTLE_DECK_JSON = None  # type: str | None
-
-
-def get_battle_deck_json():
-    """Return cached BattleDeck JSON, loading from data.json if not yet cached."""
-    global _CACHED_BATTLE_DECK_JSON
-    if _CACHED_BATTLE_DECK_JSON is None:
-        _CACHED_BATTLE_DECK_JSON = load_battle_deck_json(_DATA_JSON_PATH)
-    return _CACHED_BATTLE_DECK_JSON
-
 def fetch_battle_deck_from_server(service_id):
     """Fetch a player's BattleDeck JSON from server.py's internal API: the drafted one for an
     Arena match, otherwise the active one. Returns None on failure."""
@@ -274,47 +173,6 @@ def fetch_battle_deck_from_server(service_id):
     except Exception as e:
         log.warning("fetch_battle_deck_from_server(%s) failed: %s", service_id, e)
         return None
-
-
-def write_deck_files_for_dll_fallback(p1_deck_json: str = None, p2_deck_json: str = None):
-    """
-    Write deck JSON to %TEMP%/gwent_relay_deck_<0|1>.json.
-
-    gwent_relay_deck_0.json → P1's deck (game.Settings.P1.Deck)
-    gwent_relay_deck_1.json → P2's deck (game.Settings.P2.Deck)
-
-    When p1_deck_json / p2_deck_json are provided (cross-network: each player sent
-    their own deck in PlayerInitialized), the correct per-player decks are written.
-    When not provided (single-machine fallback), both slots get the same data.json deck.
-
-    These files are read by the mod's LobbyInitialized lambda as a last-resort fallback
-    when neither the relay-push cache (TypeID=0x42) nor the local OnStartMatchmaking
-    cache has been populated.  The relay-push path is preferred for cross-network play.
-    """
-    fallback_json = get_battle_deck_json()
-
-    p1_json = p1_deck_json or fallback_json
-    p2_json = p2_deck_json or fallback_json
-
-    if not p1_json and not p2_json:
-        log.warning("write_deck_files_for_dll_fallback: no deck available for either player — skipping")
-        return False
-
-    tmp = tempfile.gettempdir()
-    ok = True
-    for idx, deck_json in [(0, p1_json), (1, p2_json)]:
-        if not deck_json:
-            log.warning("write_deck_files_for_dll_fallback: no deck for slot %d — skipping", idx)
-            continue
-        p = os.path.join(tmp, f"gwent_relay_deck_{idx}.json")
-        try:
-            with open(p, "w", encoding="utf-8") as f:
-                f.write(deck_json)
-            log.info("Wrote deck fallback file: %s (%d bytes)", p, len(deck_json))
-        except Exception as e:
-            log.warning("Failed to write deck fallback file %s: %s", p, e)
-            ok = False
-    return ok
 
 
 def decode_game_action_summary(payload: bytes) -> str:
@@ -774,8 +632,9 @@ class Player:
         self.gone = True
         log.info("P%d has left", self.slot)
         if playing() and not self.other.gone:
+            self.tracker['winner'] = self.other.slot
             await self.other.event(LOBBY_EVENT_PLAYER_DISCONNECTED, self.slot)
-            asyncio.ensure_future(_finish_without_report(self.tracker, winner=self.other.slot))
+            asyncio.ensure_future(_finish_without_report(self.tracker, 10.0))
         return False
 
     async def come_back(self, ws):
@@ -861,19 +720,20 @@ def _reports(crowns):
             for slot in (1, 2)]
 
 
-async def _finish_without_report(init_tracker, winner=0):
+async def _finish_without_report(init_tracker, seconds=2.0):
     """The match is over; give the mod's report some time. Without it nobody knows who
     won, so it is a draw: both players get past the outcome screen and nobody is paid
-    for a win that wasn't one. Unless the other player has left: then winner is the slot
-    of who stayed."""
+    for a win that wasn't one. Unless one of them has left: then the other one wins. An
+    older mod that is left behind ends the match itself, which looks like a normal end."""
     game_id = init_tracker.get('game_id', 0)
     game_id_str = str(game_id)
-    await asyncio.sleep(10.0 if winner else 2.0)
+    await asyncio.sleep(seconds)
     async with init_tracker['lock']:
         if init_tracker.get('game_finish_triggered'):
             log.info("Fallback skipped: CrownsReport already handled game_id=%s", game_id_str)
             return
         init_tracker['game_finish_triggered'] = True
+    winner = init_tracker.get('winner', 0)
     log.warning("CrownsReport not received; winner: %s game_id=%s", winner or "nobody, a draw", game_id_str)
     crowns = {0: (2, 2), 1: (2, 0), 2: (0, 2)}[winner]
     await _fire_game_finish_from_crowns(init_tracker, game_id, game_id_str,
@@ -947,68 +807,10 @@ async def pipe(src, dst, init_tracker: dict):
                     info_present = "PlayerInfo" in p_params
                     log.info("%s PlayerInitialized: name=%r serviceId=%d hasDeck=%s hasPlayerInfo=%s params_keys=%s",
                              label, p_name, p_sid, deck_present, info_present, list(p_params.keys()))
-                    # GOG matchmaking path never sets Params["Deck"].
-                    # The mod's OnStartMatchmaking patch appends each client's deck to
-                    # gwent_relay_deck_queue.json in the order they click "Find Game":
-                    #   queue[0] → first  client to queue → C1/P1
-                    #   queue[1] → second client to queue → C2/P2
-                    # This works even on same-machine testing where both clients share
-                    # %TEMP% and have the same ServiceId (same GOG account).
-                    # Fallback chain: queue → deck_0.json → data.json
-                    # ── PlayerInfo queue read ─────────────────────────────────────────
-                    # Read the playerinfo queue written by the mod's OnStartMatchmaking
-                    # patch.  Stored in init_tracker for _send_lobby_init_sequence.
-                    if not info_present:
-                        info_json_val = None
-                        try:
-                            tmp_pi = tempfile.gettempdir()
-                            pi_queue_path = os.path.join(tmp_pi, "gwent_relay_playerinfo_queue.json")
-                            pi_queue_index = src_player_id - 1
-                            if os.path.exists(pi_queue_path):
-                                with open(pi_queue_path, "r", encoding="utf-8") as _pif:
-                                    pi_queue = json.loads(_pif.read())
-                                if isinstance(pi_queue, list) and len(pi_queue) > pi_queue_index:
-                                    candidate = pi_queue[pi_queue_index].strip() if pi_queue[pi_queue_index] else ""
-                                    if candidate:
-                                        info_json_val = candidate
-                                        log.info("%s Injected PlayerInfo from queue[%d] (%d bytes)",
-                                                 label, pi_queue_index, len(info_json_val))
-                        except Exception as _pie:
-                            log.warning("%s Could not read playerinfo queue: %s", label, _pie)
-                        if info_json_val:
-                            p_params = dict(p_params)  # copy before mutating (may already be copied for deck)
-                            p_params["PlayerInfo"] = info_json_val
-
                     if not deck_present:
-                        deck_json = None
-                        # Fetch from server.py API using player's serviceId
+                        # The mod sends the deck itself; without it, the server knows the active one.
                         deck_json = await asyncio.get_event_loop().run_in_executor(
                             None, fetch_battle_deck_from_server, src.user_id)
-                        if deck_json:
-                            log.info("%s Fetched Deck from server API for serviceId=%d (%d bytes)",
-                                     label, p_sid, len(deck_json))
-                        else:
-                            # Fallback: try local temp files (same-machine testing)
-                            tmp = tempfile.gettempdir()
-                            queue_index = src_player_id - 1
-                            queue_path = os.path.join(tmp, "gwent_relay_deck_queue.json")
-                            try:
-                                if os.path.exists(queue_path):
-                                    with open(queue_path, "r", encoding="utf-8") as _qf:
-                                        queue = json.loads(_qf.read())
-                                    if isinstance(queue, list) and len(queue) > queue_index:
-                                        candidate = queue[queue_index].strip() if queue[queue_index] else ""
-                                        if candidate:
-                                            deck_json = candidate
-                                            log.info("%s Injected Deck from queue[%d] (%d bytes)", label, queue_index, len(deck_json))
-                            except Exception as _e:
-                                log.warning("%s Could not read deck queue: %s", label, _e)
-                            if not deck_json:
-                                deck_json = get_battle_deck_json()
-                                if deck_json:
-                                    log.info("%s Injected Deck from data.json (last-resort fallback)", label)
-                                else:
-                                    log.warning("%s No deck available from any source", label)
                         if deck_json:
                             p_params = dict(p_params)  # copy before mutating
                             p_params["Deck"] = deck_json
@@ -1192,12 +994,9 @@ async def _send_lobby_init_sequence(tracker: dict):
     Steps 3-4 are the Problem 2 fix for cross-network multiplayer.  Each client
     receives both decks from the relay just before LobbyInitialized fires, so the
     LobbyInitialized lambda can load game.Settings.P1/P2.Deck from the in-process
-    DeckCache without touching %TEMP% files.
-
+    DeckCache.
     """
-    # Grab the deck JSON collected from each player's PlayerInitialized params.
-    # These were injected by the relay's pipe() handler: if the client didn't
-    # include a Deck param (GOG path), the relay injected it from data.json.
+    # The decks from each player's PlayerInitialized params, or from the server (see pipe()).
     params1 = tracker.get('params_1', {})
     params2 = tracker.get('params_2', {})
     deck1_json = params1.get('Deck')  # P1's deck JSON (or None)
@@ -1208,7 +1007,6 @@ async def _send_lobby_init_sequence(tracker: dict):
     if not deck2_json:
         log.warning("_send_lobby_init_sequence: no deck for P2 — deck push will be skipped for P2")
 
-    # Grab the PlayerInfo JSON injected from the playerinfo queue.
     info1_json = params1.get('PlayerInfo')  # P1's RelayPlayerInfo JSON (or None)
     info2_json = params2.get('PlayerInfo')  # P2's RelayPlayerInfo JSON (or None)
 
@@ -1216,17 +1014,6 @@ async def _send_lobby_init_sequence(tracker: dict):
         log.warning("_send_lobby_init_sequence: no PlayerInfo for P1 — info push will be skipped for P1")
     if not info2_json:
         log.warning("_send_lobby_init_sequence: no PlayerInfo for P2 — info push will be skipped for P2")
-
-    # ── Re-write %TEMP% fallback files with correct per-player decks ──────────
-    # Now that we have both players' decks, overwrite the same-deck stub that
-    # was written at SetupPlayers time.  This ensures the file-based fallback
-    # path in LobbyInitialized also has the correct decks.
-    # (On the relay host these are the canonical files; on remote clients the
-    # TypeID=0x42 push fills DeckCache directly without needing these files.)
-    write_deck_files_for_dll_fallback(
-        p1_deck_json=deck1_json,
-        p2_deck_json=deck2_json,
-    )
 
     # ── Send sequence to each client ──────────────────────────────────────────
     decks, infos = {1: deck1_json, 2: deck2_json}, {1: info1_json, 2: info2_json}
@@ -1374,22 +1161,6 @@ async def _log_handshake(*args):
 async def main():
     log.info("Gwent relay+server starting on ws://%s:%d", HOST, PORT)
 
-    # Clear any deck/playerinfo queues left over from a previous run so clients
-    # that queue after the relay starts always write fresh entries at indices 0 and 1.
-    for _qname in ("gwent_relay_deck_queue.json", "gwent_relay_playerinfo_queue.json"):
-        _qp = os.path.join(tempfile.gettempdir(), _qname)
-        try:
-            if os.path.exists(_qp):
-                os.remove(_qp)
-                log.info("Cleared stale queue: %s", _qp)
-        except Exception as _e:
-            log.warning("Could not clear queue %s: %s", _qname, _e)
-
-    deck_json = get_battle_deck_json()
-    if deck_json:
-        log.info("Deck pre-loaded (%d bytes)", len(deck_json))
-    else:
-        log.warning("No deck loaded from data.json -- games will have empty decks")
     async with serve(handler, HOST, PORT, ping_interval=None,
                      process_request=_log_handshake):
         log.info("Ready")

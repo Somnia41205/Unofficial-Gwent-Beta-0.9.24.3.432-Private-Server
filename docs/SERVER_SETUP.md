@@ -11,13 +11,7 @@ There are three things to do:
 3. Point the launcher at your server and share its IP with those you want to
    play with.
 
-That's it. The launcher handles all of the messy client-side setup
-(certificate, DNS redirect, game mod) automatically.
-
-> **What's actually happening:** the game thinks it's talking to GOG's
-> servers. Your server pretends to be GOG — nginx answers the `*.gog.com`
-> domains on port 443 and forwards everything to `server.py`. Your friends'
-> launchers redirect the game to your server.
+That's it. The launcher handles everything on the players' side.
 
 ---
 
@@ -58,79 +52,41 @@ python3 extract_data_definitions.py "D:\path\to\Gwent The Witcher Card Game"
 
 This writes `deploy/Data_definitions/` (Templates.xml, Abilities.xml, etc.).
 
-Then, from the `deploy/` folder of **your local copy of this repo**, upload the
-server files. Note the `static/` folder and the `Data_definitions/` you just
-generated — both are required:
+Then, from the `deploy/` folder of **your local copy of this repo**, upload the server's files. The
+`Data_definitions/` you just generated are required for the first installation:
 
 ```bash
-scp setup_server.sh \
-    server.py broker.py relay.py db.py seasons.py quests.py arena.py \
-    rewards.json nginx-gwent.conf \
-    ubuntu@<YOUR_PUBLIC_IP>:~
-scp -r static Data_definitions ubuntu@<YOUR_PUBLIC_IP>:~
+ssh ubuntu@<YOUR_PUBLIC_IP> mkdir -p gwent
+scp setup_server.sh server.py broker.py relay.py db.py seasons.py quests.py arena.py \
+    rewards.json nginx-gwent.conf ubuntu@<YOUR_PUBLIC_IP>:gwent/
+scp -r static Data_definitions ubuntu@<YOUR_PUBLIC_IP>:gwent/
 ```
 
-
-SSH into the machine:
+Install and start it:
 
 ```bash
-ssh -i <your_private_key> ubuntu@<YOUR_PUBLIC_IP>
+ssh ubuntu@<YOUR_PUBLIC_IP> sudo bash gwent/setup_server.sh
 ```
 
-On the server, run the setup script:
+The script installs Python, nginx and OpenSSL, makes a certificate, opens the ports in the machine's own firewall,
+installs the server as `systemd` services and checks that it answers. At the end it says whether new launchers and
+launchers up to v1.0.3 can connect. nginx is only there for the old ones.
 
-```bash
-sudo bash setup_server.sh
-```
+## Updating it
 
-It installs Python, nginx, and OpenSSL, generates the TLS certificate, opens
-the firewall ports, writes the nginx config, and creates the `systemd`
-services. Then put the files in place and start everything:
+Upload the files again and run the same command. Accounts and settings stay. The script makes a backup of the
+database first (`/opt/gwent-server/data/backup-...`, the newest five are kept). If the new version doesn't start, it
+puts the old one back.
 
-```bash
-sudo cp server.py broker.py relay.py db.py seasons.py quests.py arena.py \
-        rewards.json /opt/gwent-server/
-sudo cp -r static Data_definitions /opt/gwent-server/
-sudo chown -R gwent:gwent /opt/gwent-server
-
-sudo systemctl start gwent.target
-sudo systemctl status gwent-server gwent-broker gwent-relay   # all "active (running)"?
-```
-
-> **nginx note:** `setup_server.sh` writes and enables its own nginx config
-> automatically — you don't normally touch nginx yourself (the package is
-> installed by the script; it is **not** bundled in this repo). If the
-> auto-generated config doesn't work correctly or completely, the bundled
-> `nginx-gwent.conf` is an alternative that may work — copy it into place and
-> reload:
->
-> ```bash
-> sudo cp nginx-gwent.conf /etc/nginx/sites-available/gwent
-> sudo nginx -t && sudo systemctl reload nginx
-> ```
-
-Quick check that the API is alive:
-
-```bash
-curl -k https://127.0.0.1/register -H "Content-Type: application/json" \
-  -d '{"username":"TestUser"}'
-```
-
-A JSON response with an `"id"` means it's working. To watch what's happening
-live (the most useful debugging tool):
-
-```bash
-sudo journalctl -u gwent-relay -f
-```
+Update the server **before** you publish a new launcher. Players with older launchers can go on playing.
 
 ---
 
 ## 3. Share the address
 
-**Share** the resulting public ip with those you want to play. On first run it sets up the
-certificate, the DNS redirect, the Galaxy spoof, and the game mod, then launches
-Gwent pointed at your server. Each player picks a username on first launch and
-is registered automatically.
+**Share** the public address with those you want to play. In the launcher they choose **Other** as the server and
+enter it. To build a launcher that has your server as **Community**, write the address into `server.txt`
+and run `python release.py --build-only`.
 
 (Players also need the Gwent 0.9.24.3.432 beta game files)
 
@@ -155,8 +111,8 @@ sqlite3 /opt/gwent-server/data/gwent.db \
 ## Settings
 
 Create `settings.json` in the server's data folder to change a rule. It works at
-once, without a restart, and players need no update. In the Windows host program
-it's a checkbox.
+once, without a restart, and players need no update. When the launcher
+hosts, they are on its page **Host**.
 
 ```json
 { "ranked_ai": false }
@@ -180,13 +136,10 @@ Re-check both firewalls (Oracle Security List *and* the VM's iptables).
 **Friend invites never arrive** — port 8447 is blocked. Same fix: open 8447 in
 both firewalls (it carries game invitations between players).
 
-**The launcher can't reach the server** — make sure the address in `server.txt`
-was right *before* you built, and that `curl -k https://127.0.0.1/register`
-works on the server itself. If it works locally but friends can't connect, the
-problem is the network path (ports / DNS), not the server.
+**The launcher can't reach the server**: does `curl http://127.0.0.1:8448/settings` work on the server itself? If so,
+port 8448 is blocked in one of the two firewalls.
 
-**Players get signed out** — that's almost always client-side; have them re-run
-the launcher, which reinstalls the certificate and redirect.
+**Only players with an old launcher can't connect**: run `setup_server.sh` again and read its last lines.
 
 ---
 

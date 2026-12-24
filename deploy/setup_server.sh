@@ -1,236 +1,152 @@
 #!/bin/bash
-# Gwent Beta Private Server — Oracle Cloud / Ubuntu Server Setup Script
-# Run as root (or with sudo) on a fresh Ubuntu 22.04+ ARM or x86 instance.
+# Installs the server on Ubuntu 22.04 or newer, or updates it (see docs/SERVER_SETUP.md).
+# Run it from the folder with the server's files:
 #
-# Usage:
-#   curl -sSL https://your-server.com/setup.sh | sudo bash
-#   — or —
 #   sudo bash setup_server.sh
 #
-# Prerequisites: Oracle Cloud instance with ports 443, 7777, 8445, 8447, 8448 open
-# in the VCN security list (see SERVER_SETUP.md).
-
+# An update keeps accounts and settings. If the new version doesn't work, the old one is put back.
 set -euo pipefail
 
-# ---------------------------------------------------------------------------
-# Configuration — edit these
-# ---------------------------------------------------------------------------
-GWENT_USER="gwent"
-GWENT_DIR="/opt/gwent-server"
-CERT_DIR="${GWENT_DIR}/certs"
-DATA_DIR="${GWENT_DIR}/data"
+SRC="$(cd "$(dirname "$0")" && pwd)"
+DIR=/opt/gwent-server
+DATA=$DIR/data
+CERTS=$DIR/certs
+PROGRAMS="server.py broker.py relay.py db.py seasons.py quests.py arena.py"
+PARTS="gwent-server gwent-broker gwent-relay"
+PORTS="443 7777 8445 8447 8448"     # 443 is for launchers up to v1.0.3
 
-# Auto-detect the public IP (Oracle Cloud metadata endpoint)
-PUBLIC_IP=$(curl -s -H "Authorization: Bearer Oracle" \
-  http://169.254.169.254/opc/v1/vnics/ 2>/dev/null \
-  | python3 -c "import sys,json; print(json.load(sys.stdin)[0]['publicIp'])" 2>/dev/null \
-  || curl -s ifconfig.me 2>/dev/null \
-  || echo "REPLACE_WITH_YOUR_PUBLIC_IP")
+fail() { echo "ERROR: $*" >&2; exit 1; }
 
-echo "============================================="
-echo "  Gwent Beta Private Server — Setup"
-echo "  Detected public IP: ${PUBLIC_IP}"
-echo "============================================="
+[ "$(id -u)" = 0 ] || fail "run it with sudo"
+for f in $PROGRAMS static; do [ -e "$SRC/$f" ] || fail "$f is missing next to this script"; done
+[ -f $DIR/server.py ] && UPDATE=1 || UPDATE=
+[ -n "$UPDATE" ] || [ -d "$SRC/Data_definitions" ] || fail "Data_definitions is missing, see the guide"
 
-# ---------------------------------------------------------------------------
-# 1. System packages
-# ---------------------------------------------------------------------------
-echo "[1/7] Installing system packages..."
-apt-get update -qq
-apt-get install -y -qq python3 python3-pip nginx openssl
-
-# ---------------------------------------------------------------------------
-# 2. Create user and directories
-# ---------------------------------------------------------------------------
-echo "[2/7] Creating gwent user and directories..."
-id -u ${GWENT_USER} &>/dev/null || useradd -r -s /bin/false -m -d ${GWENT_DIR} ${GWENT_USER}
-mkdir -p ${GWENT_DIR} ${CERT_DIR} ${DATA_DIR}
-
-# ---------------------------------------------------------------------------
-# 3. Generate self-signed TLS certificate
-# ---------------------------------------------------------------------------
-echo "[3/7] Generating TLS certificate..."
-if [ ! -f "${CERT_DIR}/fake.crt" ]; then
-    openssl req -x509 -newkey rsa:2048 \
-        -keyout "${CERT_DIR}/fake.key" \
-        -out "${CERT_DIR}/fake.crt" \
-        -days 3650 -nodes \
-        -subj "/CN=*.gog.com" \
-        -addext "subjectAltName=DNS:*.gog.com,DNS:gog.com"
-    echo "  Certificate generated."
-else
-    echo "  Certificate already exists, skipping."
+echo "[1/6] Packages"
+if ! { command -v nginx && command -v openssl && command -v curl && python3 -c "import websockets"; } >/dev/null 2>&1; then
+    apt-get update -qq
+    apt-get install -y -qq python3 python3-websockets nginx openssl curl
 fi
 
-# ---------------------------------------------------------------------------
-# 4. Configure OS firewall (iptables — Oracle Cloud Ubuntu uses this)
-# ---------------------------------------------------------------------------
-echo "[4/7] Configuring firewall..."
-# Oracle Cloud Ubuntu images have iptables rules that block non-SSH by default.
-# We need to open ports BEFORE the REJECT rule.
-for PORT in 443 7777 8445 8447 8448; do
-    if ! iptables -C INPUT -p tcp --dport ${PORT} -j ACCEPT 2>/dev/null; then
-        iptables -I INPUT 1 -p tcp --dport ${PORT} -j ACCEPT
-        echo "  Opened port ${PORT}"
-    fi
+echo "[2/6] User, folders, certificate"
+id -u gwent &>/dev/null || useradd -r -s /bin/false -m -d $DIR gwent
+mkdir -p $DIR $DATA $CERTS
+[ -f $CERTS/fake.crt ] || openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=*.gog.com" \
+    -addext "subjectAltName=DNS:*.gog.com,DNS:gog.com" -keyout $CERTS/fake.key -out $CERTS/fake.crt 2>/dev/null
+if [ ! -f $DIR/gwent.env ]; then
+    # only for launchers up to v1.0.3; newer ones use the address they reached the server at
+    IP=$(curl -s -m 10 ifconfig.me || true)
+    printf 'GWENT_SERVER_IP=%s\nGWENT_DATA_DIR=%s\nGWENT_CERT_DIR=%s\nGWENT_USE_SQLITE=1\n' "$IP" $DATA $CERTS > $DIR/gwent.env
+fi
+DATA=$(sed -n 's/^GWENT_DATA_DIR=//p' $DIR/gwent.env)
+
+echo "[3/6] Firewall of this machine"
+for port in $PORTS; do      # before the rule that rejects everything on Oracle's images
+    iptables -C INPUT -p tcp --dport $port -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport $port -j ACCEPT
 done
+command -v netfilter-persistent >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iptables-persistent
+netfilter-persistent save >/dev/null 2>&1
 
-# Persist iptables rules
-if command -v netfilter-persistent &>/dev/null; then
-    netfilter-persistent save
-else
-    apt-get install -y -qq iptables-persistent
-    netfilter-persistent save
+echo "[4/6] Server"
+if [ -n "$UPDATE" ]; then
+    # The backup of the database is taken while the server runs. The five newest ones are kept.
+    BACKUP=$DATA/backup-$(date +%Y%m%d-%H%M%S).db
+    [ ! -f $DATA/gwent.db ] || python3 -c "import sqlite3, sys; sqlite3.connect(sys.argv[1]).backup(sqlite3.connect(sys.argv[2]))" $DATA/gwent.db "$BACKUP"
+    { ls -1t $DATA/backup-*.db 2>/dev/null || true; } | tail -n +6 | xargs -r rm --
+    rm -rf $DIR/previous && mkdir $DIR/previous
+    for f in $PROGRAMS static rewards.json; do [ ! -e $DIR/$f ] || cp -r $DIR/$f $DIR/previous/; done
 fi
-
-# ---------------------------------------------------------------------------
-# 5. Install nginx config
-# ---------------------------------------------------------------------------
-echo "[5/7] Configuring nginx..."
-cat > /etc/nginx/sites-available/gwent <<'NGINX_EOF'
-# Gwent Beta Private Server — nginx reverse proxy
-# All seawolf-*.gog.com domains proxy to server.py on 127.0.0.1:8443
-
-upstream gwent_backend {
-    server 127.0.0.1:8443;
+install_files() {       # from a folder; an older version may not have all of them
+    for f in $PROGRAMS static; do
+        rm -rf $DIR/$f
+        [ ! -e "$1/$f" ] || cp -r "$1/$f" $DIR/$f
+    done
 }
-
-server {
-    listen 443 ssl default_server;
-    server_name seawolf-config.gog.com seawolf-deck.gog.com seawolf-inventory.gog.com
-                seawolf-shop.gog.com seawolf-rankings.gog.com seawolf-profile.gog.com
-                seawolf-rewards.gog.com seawolf-matchmaking.gog.com seawolf-games-log.gog.com
-                remote-config.gog.com notifications-pusher.gog.com users.gog.com auth.gog.com;
-
-    ssl_certificate     /opt/gwent-server/certs/fake.crt;
-    ssl_certificate_key /opt/gwent-server/certs/fake.key;
-
-    # Static files for shop catalog, card definitions, etc.
-    # Adjust root path to where your static game data lives
-    root /opt/gwent-server/static;
-
-    # Proxy everything to the Python backend
-    location / {
-        proxy_pass https://gwent_backend;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_ssl_verify off;
-    }
-}
-NGINX_EOF
-
-ln -sf /etc/nginx/sites-available/gwent /etc/nginx/sites-enabled/gwent
-rm -f /etc/nginx/sites-enabled/default
-nginx -t && systemctl reload nginx
-
-# ---------------------------------------------------------------------------
-# 6. Create systemd service units
-# ---------------------------------------------------------------------------
-echo "[6/7] Creating systemd services..."
-
-# Common environment file
-cat > ${GWENT_DIR}/gwent.env <<EOF
-GWENT_SERVER_IP=${PUBLIC_IP}
-GWENT_DATA_DIR=${DATA_DIR}
-GWENT_CERT_DIR=${CERT_DIR}
-GWENT_USE_SQLITE=1
-EOF
-
-# server.py
-cat > /etc/systemd/system/gwent-server.service <<EOF
+install_files "$SRC"
+# The rewards.json in the repository may be the empty one.
+[ ! -f "$SRC/rewards.json" ] || [ "$(stat -c %s "$SRC/rewards.json")" -lt 1000 ] || cp "$SRC/rewards.json" $DIR/
+[ ! -d "$SRC/Data_definitions" ] || { rm -rf $DIR/Data_definitions && cp -r "$SRC/Data_definitions" $DIR/; }
+chown -R gwent:gwent $DIR
+for part in $PARTS; do
+    cat > /etc/systemd/system/$part.service <<EOF
 [Unit]
-Description=Gwent Beta API Server
+Description=Gwent open beta: ${part#gwent-}
 After=network.target
 
 [Service]
-Type=simple
-User=${GWENT_USER}
-WorkingDirectory=${GWENT_DIR}
-EnvironmentFile=${GWENT_DIR}/gwent.env
-ExecStart=/usr/bin/python3 ${GWENT_DIR}/server.py
+User=gwent
+WorkingDirectory=$DIR
+EnvironmentFile=$DIR/gwent.env
+ExecStart=/usr/bin/python3 $DIR/${part#gwent-}.py
 Restart=always
 RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 EOF
-
-# broker.py
-cat > /etc/systemd/system/gwent-broker.service <<EOF
-[Unit]
-Description=Gwent Beta WebSocket Broker
-After=network.target
-
-[Service]
-Type=simple
-User=${GWENT_USER}
-WorkingDirectory=${GWENT_DIR}
-EnvironmentFile=${GWENT_DIR}/gwent.env
-ExecStart=/usr/bin/python3 ${GWENT_DIR}/broker.py
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-# relay.py
-cat > /etc/systemd/system/gwent-relay.service <<EOF
-[Unit]
-Description=Gwent Beta Game Relay
-After=network.target
-
-[Service]
-Type=simple
-User=${GWENT_USER}
-WorkingDirectory=${GWENT_DIR}
-EnvironmentFile=${GWENT_DIR}/gwent.env
-ExecStart=/usr/bin/python3 ${GWENT_DIR}/relay.py
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-# Target to manage all services together
+done
 cat > /etc/systemd/system/gwent.target <<EOF
 [Unit]
-Description=Gwent Beta Private Server
-Requires=gwent-server.service gwent-broker.service gwent-relay.service
-After=gwent-server.service gwent-broker.service gwent-relay.service
+Description=Gwent open beta server
+Requires=$(printf '%s.service ' $PARTS)
+After=$(printf '%s.service ' $PARTS)
 
 [Install]
 WantedBy=multi-user.target
 EOF
-
 systemctl daemon-reload
-systemctl enable gwent-server gwent-broker gwent-relay gwent.target
+systemctl enable -q $PARTS gwent.target
+systemctl restart $PARTS
 
-# ---------------------------------------------------------------------------
-# 7. Set ownership
-# ---------------------------------------------------------------------------
-echo "[7/7] Setting file ownership..."
-chown -R ${GWENT_USER}:${GWENT_USER} ${GWENT_DIR}
+echo "[5/6] Does it work?"
+working() {
+    for i in $(seq 20); do
+        curl -sf -m 5 http://127.0.0.1:8448/settings >/dev/null && systemctl is-active -q $PARTS && return 0
+        sleep 1
+    done
+    return 1
+}
+if ! working; then
+    journalctl -u gwent-server -u gwent-broker -u gwent-relay -n 40 --no-pager || true
+    if [ -n "$UPDATE" ]; then
+        install_files $DIR/previous
+        [ ! -f $DIR/previous/rewards.json ] || cp $DIR/previous/rewards.json $DIR/
+        chown -R gwent:gwent $DIR
+        systemctl restart $PARTS
+        fail "the new version didn't start (see above), so the old one runs again"
+    fi
+    fail "the server didn't start, see above"
+fi
+echo "New launchers: yes"
 
-echo ""
-echo "============================================="
-echo "  Setup complete!"
-echo ""
-echo "  Next steps:"
-echo "  1. Copy server files to ${GWENT_DIR}/"
-echo "     (server.py, broker.py, relay.py, db.py, seasons.py, quests.py, arena.py,"
-echo "      rewards.json, static game data, etc.)"
-echo ""
-echo "  2. If migrating from JSON, run:"
-echo "     cd ${GWENT_DIR} && python3 db.py ${DATA_DIR}"
-echo ""
-echo "  3. Start all services:"
-echo "     sudo systemctl start gwent.target"
-echo ""
-echo "  4. Check status:"
-echo "     sudo systemctl status gwent-server gwent-broker gwent-relay"
-echo ""
-echo "  Public IP: ${PUBLIC_IP}"
-echo "  Ports needed in VCN security list: 443, 7777, 8445, 8447, 8448"
-echo "============================================="
+echo "[6/6] nginx, for launchers up to v1.0.3"
+if grep -q gwent-server /etc/nginx/nginx.conf; then     # set up by hand from an older nginx-gwent.conf
+    NGINX=/etc/nginx/nginx.conf
+    cp "$SRC/nginx-gwent.conf" $NGINX.new
+else
+    NGINX=/etc/nginx/sites-available/gwent
+    # the same without the frame that nginx.conf has already
+    sed -n '/^    server {/,/^    }/p' "$SRC/nginx-gwent.conf" > $NGINX.new
+fi
+[ ! -f $NGINX ] || cp $NGINX $NGINX.before
+mv $NGINX.new $NGINX
+if [ $NGINX != /etc/nginx/nginx.conf ]; then
+    ln -sf $NGINX /etc/nginx/sites-enabled/gwent
+    rm -f /etc/nginx/sites-enabled/default
+fi
+if nginx -t 2>/dev/null; then
+    systemctl reload-or-restart nginx
+else
+    nginx -t || true
+    [ ! -f $NGINX.before ] || cp $NGINX.before $NGINX
+    echo "WARNING: nginx doesn't accept the new configuration, so it keeps the old one."
+fi
+
+if curl -skf -m 5 --resolve seawolf-inventory.gog.com:443:127.0.0.1 https://seawolf-inventory.gog.com/item_definitions | grep -q '"Arena Ticket"'; then
+    echo "Launchers up to v1.0.3: yes"
+else
+    echo "Launchers up to v1.0.3: NO. Does one of these files still have an older configuration?"
+    grep -rl gwent-server /etc/nginx || true
+fi
+echo
+echo "Done. TCP ports that have to be open in the firewall of your provider, too: $PORTS"

@@ -50,6 +50,14 @@ namespace GwentBetaRestorationMod
 
             _harmony = new HarmonyLib.Harmony("com.gwentbeta.restoration");
 
+            // The notes this mod takes during matches, for error reports (see CreateClientConnector)
+            try
+            {
+                foreach (string file in Directory.GetFiles(Path.GetTempPath(), "gwent_patch_trace_pid*.log"))
+                    if (File.GetLastWriteTime(file) < DateTime.Now.AddDays(-3)) File.Delete(file);
+            }
+            catch (Exception) { }   // another copy of the game may still use one
+
             // --- SSL cert bypass (eliminates Fiddler) ---
             Patch_GOGCertificateValidator.Apply(_harmony);
             Network.DirectConnect.Apply(_harmony);

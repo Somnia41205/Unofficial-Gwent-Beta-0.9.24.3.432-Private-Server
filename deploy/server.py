@@ -6,6 +6,7 @@ import os
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import socketserver
 import ssl
+import sys
 import re
 import threading
 import time
@@ -38,7 +39,7 @@ if USE_SQLITE:
     print(f"[SERVER] Using SQLite backend: {_db.DB_PATH}")
 
 # ── Online/remote play configuration ────────────────────────────────────────
-# SERVER_IP: the public IP or hostname remote clients will connect to.
+# SERVER_IP: the public IP or hostname that clients with a launcher up to v1.0.3 will connect to.
 # Set via environment variable, or defaults to 127.0.0.1 for localhost play.
 SERVER_IP = os.environ.get("GWENT_SERVER_IP", "127.0.0.1").strip()
 # Path to the game's card templates XML — update this to your data_definitions file path
@@ -1636,6 +1637,11 @@ TEMPORARY_ID = re.compile(r"(?<=/users/)\d+(?=/(?:cards/)?public(?:\?|$))|(?<=[?
 
 
 class GwentHandler(BaseHTTPRequestHandler):
+    timeout = 60    # for each read, so that a silent connection doesn't keep its thread
+
+    def match_address(self, lobby):
+        """Where this player finds the relay."""
+        return lobby["endpoint"]
 
     def parse_request(self):
         """Puts the user ID in the place of a temporary one. The answer gets the temporary one again."""
@@ -1808,9 +1814,35 @@ class GwentHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     # --- GET ---
+    def send_static(self, path):
+        """Answers that are the same for everyone. False if path has none."""
+        if path == "/item_definitions":
+            self.send_json(self.collection_response(list(ITEM_DEFINITIONS.values())))
+            return True
+        for pattern, name in STATIC_FILES:
+            m = re.match(pattern, self.headers.get("Host", "") + path)
+            if not m:
+                continue
+            name = name or m.group(1)
+            file = os.path.join(STATIC_DIR, *name.split("/"))
+            if ".." in name or not os.path.isfile(file):
+                break
+            with open(file, "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", len(body))
+            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        return False
+
     @_one_at_a_time_per_user
     def do_GET(self):
         path = self.path.split("?")[0]
+        if self.send_static(path):
+            return
         uid = _extract_user_id(path)
         data = load_data(uid)
 
@@ -2274,7 +2306,7 @@ class GwentHandler(BaseHTTPRequestHandler):
                 "platform": ticket["platform"],
                 "phase": ticket["phase"],
                 "lobby_id": ticket["lobby_id"],
-                "endpoint": lobby["endpoint"] if lobby else None,
+                "endpoint": self.match_address(lobby) if lobby else None,
                 "access_key": access_key,
             }
             self.send_json(resp)
@@ -2289,7 +2321,7 @@ class GwentHandler(BaseHTTPRequestHandler):
                 self.send_response(404)
                 self.end_headers()
                 return
-            self.send_json(lobby)
+            self.send_json(dict(lobby, endpoint=self.match_address(lobby)))
             return
 
         # Friend invite — get invitation status
@@ -2322,7 +2354,7 @@ class GwentHandler(BaseHTTPRequestHandler):
                     "confirmation_owner": inv["confirmation_owner"],
                     "confirmation_invited": inv["confirmation_invited"],
                     "declined_by": inv["declined_by"],
-                    "endpoint": inv.get("endpoint"),
+                    "endpoint": self.match_address(inv) if inv.get("endpoint") else None,
                     "date_created": inv.get("date_created"),
                 }
             print(f"[FriendInvite] GET /invitations/{inv_id} caller={caller_uid} -> access_key={access_key}")
@@ -3637,6 +3669,14 @@ import threading as _threading
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
+    request_queue_size = 128
+
+    def handle_error(self, request, client_address):
+        error = sys.exc_info()[1]
+        if isinstance(error, OSError):      # a broken connection, or something that isn't a game
+            print(f"[SERVER] {client_address[0]}: {error}")
+        else:
+            super().handle_error(request, client_address)
 
 class _ThreadedInternalServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
@@ -3665,84 +3705,58 @@ class InviteHandler(InternalHandler):
 
 DIRECT_PORT = 8448   # must match DirectConnect.cs in the mod
 
-STATIC_DIR = next((d for d in (os.path.join(DATA_DIR, "static"),
-                               os.path.join(os.path.dirname(os.path.abspath(__file__)), "static"))
-                   if os.path.isdir(d)), "")
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
-# What nginx answers itself, by service host and path.
+# by service host and path
 STATIC_FILES = [
     (r"^seawolf-(config|deck|inventory)\.gog\.com/card_definitions/prices$", "card_definitions/prices"),
     (r"^seawolf-config\.gog\.com/(game/[\w.-]+(?:/[\w.-]+)*)$", None),
+    (r"^[^/]*/(update\.json)$", None),      # see updater.py of the launcher
 ]
 
 
 class DirectHandler(GwentHandler):
     """Plain HTTP for clients whose mod connects directly, without the launcher's
-    proxies, nginx or certificates. The game's own requests carry the service in
-    the path (/host/seawolf-deck.gog.com/users/1/cards), because /public means
+    proxies or certificates. The game's own requests carry the service in the
+    path (/host/seawolf-deck.gog.com/users/1/cards), because /public means
     something else on each service. GOG's library can't do that, but its
     requests are unambiguous."""
 
-    def _handle(self, method):
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        self.reached_at = self.headers.get("Host", "").rsplit(":", 1)[0]
         m = re.match(r"^/host/([\w.-]+)(/.*)$", self.path)
         if m:
-            host, self.path = m.groups()
-            self.headers.replace_header("Host", host)
-        else:
-            host = ""
-        path = self.path.split("?")[0]
-        if method == "GET" and self._static(host, path):
-            return
-        getattr(super(), "do_" + method)()
+            self.headers.replace_header("Host", m.group(1))
+            self.path = m.group(2)
+        return True
 
-    def _static(self, host, path):
-        if path == "/item_definitions":
-            self.send_json(self.collection_response(list(ITEM_DEFINITIONS.values())))
-            return True
-        for pattern, name in STATIC_FILES:
-            m = re.match(pattern, host + path)
-            if not m:
-                continue
-            name = name or m.group(1)
-            file = os.path.join(STATIC_DIR, *name.split("/"))
-            if ".." in name or not os.path.isfile(file):
-                break
-            with open(file, "rb") as f:
-                body = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", len(body))
-            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-            self.end_headers()
-            self.wfile.write(body)
-            return True
-        return False
-
-    def do_GET(self):    self._handle("GET")
-    def do_POST(self):   self._handle("POST")
-    def do_PUT(self):    self._handle("PUT")
-    def do_DELETE(self): self._handle("DELETE")
+    def match_address(self, lobby):
+        """At the address this player uses for the server. A host can have several: this PC
+        itself, the local network, the internet."""
+        return f"ws://{self.reached_at}:{MM_GAME_PORT}" if self.reached_at else super().match_address(lobby)
 
 
 if __name__ == "__main__":
     if USE_SQLITE:
         repair_crafted_cards()
 
-    direct_server = ThreadedHTTPServer(("0.0.0.0", DIRECT_PORT), DirectHandler)
-    _threading.Thread(target=direct_server.serve_forever, daemon=True).start()
-    print(f"[SERVER] Direct connections (plain HTTP) on port {DIRECT_PORT}")
-
-    server = ThreadedHTTPServer(("0.0.0.0", 8443), GwentHandler)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    _cert_dir = os.environ.get(
-        "GWENT_CERT_DIR",
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "Nginx", "conf"),
-    )
-    context.load_cert_chain(
-        os.path.join(_cert_dir, "fake.crt"),
-        os.path.join(_cert_dir, "fake.key")
-    )
-    server.socket = context.wrap_socket(server.socket, server_hostname="seawolf-deck.gog.com")
+    # Launchers up to v1.0.3 pretend that this server is GOG's, so they need TLS on port 443.
+    # nginx passes that on to 8443, or this server takes 443 itself.
+    tls_port = int(os.environ.get("GWENT_TLS_PORT", 8443))
+    _cert_dir = os.environ.get("GWENT_CERT_DIR", "")
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(os.path.join(_cert_dir, "fake.crt"), os.path.join(_cert_dir, "fake.key"))
+        old_server = ThreadedHTTPServer(("0.0.0.0", tls_port), GwentHandler)
+    except OSError as e:    # the port is not free, or there is no certificate
+        print(f"[SERVER] No connections from launchers up to v1.0.3 (port {tls_port}): {e}")
+    else:
+        # The handshake happens in the connection's own thread, where it can't hold up others.
+        old_server.socket = context.wrap_socket(old_server.socket, server_side=True, do_handshake_on_connect=False)
+        _threading.Thread(target=old_server.serve_forever, daemon=True).start()
+        print(f"[SERVER] Connections from launchers up to v1.0.3 on port {tls_port}")
 
     internal_server = _ThreadedInternalServer(("127.0.0.1", 8444), InternalHandler)
     _threading.Thread(target=internal_server.serve_forever, daemon=True).start()
@@ -3754,5 +3768,5 @@ if __name__ == "__main__":
     if USE_SQLITE:
         _threading.Thread(target=season_loop, daemon=True).start()
 
-    print("Gwent server running on port 8443")
-    server.serve_forever()
+    print(f"Gwent server running on port {DIRECT_PORT}")
+    ThreadedHTTPServer(("0.0.0.0", DIRECT_PORT), DirectHandler).serve_forever()

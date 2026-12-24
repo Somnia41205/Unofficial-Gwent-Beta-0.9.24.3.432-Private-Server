@@ -7,6 +7,7 @@ server or its database.
 """
 import asyncio
 import base64
+import http.client
 import json
 import os
 import sqlite3
@@ -117,6 +118,14 @@ def call(url, body=None, method=None, uid=None):
         return code, json.loads(raw)
     except ValueError:
         return code, raw
+
+
+def get_as(host, url):
+    """GET with another Host header, as if the server had been reached under that name."""
+    c = http.client.HTTPConnection(url[7:].split("/")[0], timeout=20)
+    c.request("GET", "/" + url[7:].partition("/")[2], headers={"Host": host})
+    r = c.getresponse()
+    return r.status, json.loads(r.read() or "null")
 
 
 class Base(unittest.TestCase):
@@ -602,7 +611,7 @@ class Ranked(Base):
         self.assertEqual(finish(lambda t: relay._finish_without_report(t)),
                          [(2, 9, "7", False, {}), (2, 9, "8", False, {})])
         # unless the other one has left
-        self.assertEqual(finish(lambda t: relay._finish_without_report(t, winner=2)),
+        self.assertEqual(finish(lambda t: relay._finish_without_report({**t, "winner": 2})),
                          [(0, 9, "7", False, {}), (2, 9, "8", True, {})])
         self.assertEqual(finish(lambda t: relay._finish_without_report({**t, "game_finish_triggered": True})), [])
 
@@ -1109,9 +1118,25 @@ class Direct(Base):
         self.assertIn("equipped", call(f"{DIRECT}/host/seawolf-inventory{path}")[1])
         self.assertIn("current_season", call(f"{DIRECT}/host/seawolf-rankings{path}")[1])
 
-    def test_what_nginx_answers(self):
+    def test_match_address_is_the_one_the_player_uses(self):
+        old = call(GAME + "/tickets", {"type": "quick"}, uid=self.uid)[1]["id"]
+        new = call(DIRECT + "/tickets", {"type": "quick"}, uid=self.uid + 1)[1]["id"]
+        self.assertEqual(call(f"{GAME}/tickets/{old}")[1]["endpoint"], "ws://127.0.0.1:7777")
+        ticket = get_as("my.server:8448", f"{DIRECT}/host/seawolf-matchmaking.gog.com/tickets/{new}")[1]
+        self.assertEqual(ticket["endpoint"], "ws://my.server:7777")
+        lobby = get_as("192.168.1.5:8448", f"{DIRECT}/lobbies/{ticket['lobby_id']}")[1]
+        self.assertEqual(lobby["endpoint"], "ws://192.168.1.5:7777")
+
+    def test_answers_that_are_the_same_for_everyone(self):
+        def old_launcher(p):    # the service is only in the Host header
+            host, _, path = ("seawolf-" + p).partition("/")
+            return get_as(host, f"{GAME}/{path}")
+        for get in (lambda p: call(f"{DIRECT}/host/seawolf-{p}"), old_launcher):
+            with self.subTest(get=get):
+                self.same_for_everyone(get)
+
+    def same_for_everyone(self, get):
         version = "0.9.24_sWHdAdzgBlivTN7cfpTu"
-        get = lambda p: call(f"{DIRECT}/host/seawolf-{p}")
         self.assertIn("configs", get(f"config.gog.com/game/{version}/config.json?_version=14")[1])
         self.assertEqual(get(f"config.gog.com/game/{version}/news/1/GOG/news.initial.en-us")[0], 200)
         self.assertEqual([p["id"] for p in get("shop.gog.com/platforms/GOG/products")[1]["items"]],
