@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1
+
+- Windows Defender blocked the launcher (Wacatac.B!ml, false positive). Built differently now, otherwise the same as 2.0.0
+
 ## 2.0.0
 
 If you're on v1.0.3 or older, download the new launcher once, the old one can't update itself. Your account carries over. The old

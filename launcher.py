@@ -39,7 +39,7 @@ import ui
 import updater
 from game_setup import validate_gwent_install
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 SERVER_PORT = 8448      # DIRECT_PORT in server.py
 THIS_PC = host.THIS_PC
 TITLE = "Gwent Open Beta"
