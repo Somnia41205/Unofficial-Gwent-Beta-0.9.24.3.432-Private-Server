@@ -1,19 +1,16 @@
 # Third-Party Components & Attribution
 
-This project bundles the following third-party software. Each is distributed
-under its own license, included alongside it.
+This project bundles the following third-party software. Each is distributed under its own license.
 
-## nginx
-- License: BSD-2-Clause. See `Nginx/docs/LICENSE`.
-- Bundled dependency licenses: `Nginx/docs/OpenSSL.LICENSE`,
-  `Nginx/docs/PCRE.LICENCE`, `Nginx/docs/zlib.LICENSE`.
-- `Nginx/nginx.exe` is the official Windows build, redistributed unmodified.
+- **Python** and its standard library (PSF License), **Pillow** (MIT-CMU), **cryptography** (Apache-2.0 / BSD),
+  **certifi** (MPL-2.0) and **websockets** (BSD-3-Clause), built into the launcher with **PyInstaller** (GPL with an
+  exception for the programs it makes).
+- **MelonLoader** (Apache-2.0) and the Microsoft Visual C++ runtime are not bundled. The launcher downloads them from
+  their makers when they are missing.
 
-## comet (GOG Galaxy backend reimplementation)
-- License: Apache-2.0. See `comet-main/LICENSE`.
-- We include and build comet's `dummy-service`. Modified from upstream:
-  `communication_wine.c` and the meson build (Apache-2.0 sec. 4(b)).
+The pictures of the launcher are drawn by `art/make_art.py` and belong to this project.
 
 ## Game data (CD PROJEKT RED)
-- `rewards.json`, and related game content are property of CD PROJEKT RED and are NOT covered by this project's
-  license. Included only so the restoration server can function.
+
+`rewards.json` and related game content are property of CD PROJEKT RED and are NOT covered by this project's license.
+Included only so the restoration server can function. Card data is never included; it is read from the player's own game.

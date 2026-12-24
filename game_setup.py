@@ -1,8 +1,9 @@
 """
-What the Windows launcher changes on the PC, and nothing else:
+What the launcher changes on the PC, and nothing else:
 
   * files in the game folder: MelonLoader, the mod, two settings files
   * the Visual C++ runtime MelonLoader needs, if it is missing
+  * on Linux, one entry in the settings of Wine or Proton, so that they load MelonLoader
   * removal of what launchers up to v1.0.3 left behind (they redirected the
     PC's DNS, installed certificates and swapped GOG Galaxy's service)
 
@@ -15,11 +16,14 @@ import hashlib
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
 import urllib.request
 import zipfile
+
+import certifi
 
 import local_trust
 
@@ -45,6 +49,31 @@ SERVICE_BACKUP = SERVICE_EXE + ".gog_backup"
 STAND_IN_SHA256 = "d0bab5bf442b233d31feeed1b4d305a2366ab14d530853d5f0ad035d4652adc4"
 RUNONCE_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"
 RUNONCE_NAME = "GwentBetaDnsRestore"
+
+
+# MelonLoader comes into the game as version.dll. Wine takes its own unless told otherwise.
+WINE_KEY, WINE_DLL, WINE_ORDER = r"Software\Wine\DllOverrides", "version", "native,builtin"
+
+
+def in_wine():
+    """Whether this runs on Linux, in Wine or Proton."""
+    import ctypes
+    return hasattr(ctypes.windll.ntdll, "wine_get_version")
+
+
+def _wine_prepared():
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINE_KEY) as key:
+            return winreg.QueryValueEx(key, WINE_DLL)[0] == WINE_ORDER
+    except OSError:
+        return False
+
+
+def _prepare_wine():
+    import winreg
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, WINE_KEY) as key:
+        winreg.SetValueEx(key, WINE_DLL, 0, winreg.REG_SZ, WINE_ORDER)
 
 
 def validate_gwent_install(path):
@@ -76,6 +105,8 @@ def melonloader_missing(gwent):
 
 
 def vcredist_missing():
+    if in_wine():
+        return False    # has its own
     system32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
     return not all(os.path.isfile(os.path.join(system32, f)) for f in ("MSVCP140.dll", "VCRUNTIME140.dll"))
 
@@ -95,7 +126,6 @@ def is_writable(folder):
 
 
 def _old_certs():
-    import ssl
     from cryptography import x509
     from cryptography.x509.oid import NameOID
     found = []
@@ -151,6 +181,8 @@ def todo(gwent):
     if not all(is_writable(os.path.join(gwent, f)) for f in WRITABLE_FOLDERS):
         steps.append("let the game save its settings")
         admin = True
+    if in_wine() and not _wine_prepared():
+        steps.append("prepare Wine for MelonLoader")
     old = leftovers()
     if old:
         steps.append("remove what the old launcher left behind (%s)" % ", ".join(old))
@@ -161,9 +193,16 @@ def todo(gwent):
 # ---------------------------------------------------------------------------
 # Doing it
 # ---------------------------------------------------------------------------
+def open_url(url, timeout):
+    """The site's certificate is verified. Windows fetches the certificates of the authorities only
+    when its own programs need them, so a fresh PC may not know GitHub's; that's what certifi is for."""
+    context = ssl.create_default_context()
+    context.load_verify_locations(certifi.where())
+    return urllib.request.urlopen(url, timeout=timeout, context=context)
+
+
 def download_file(url, dest, progress=None):
-    """Download from a public site. The site's certificate is verified."""
-    with urllib.request.urlopen(url, timeout=60) as resp, open(dest, "wb") as f:
+    with open_url(url, timeout=60) as resp, open(dest, "wb") as f:
         total, done = int(resp.headers.get("Content-Length", 0)), 0
         for chunk in iter(lambda: resp.read(256 * 1024), b""):
             f.write(chunk)
@@ -260,16 +299,18 @@ def _clean_up():
 
 def run(gwent, status=lambda text: None, progress=None):
     """Do everything todo() lists, except _allow_saving(), which only makes sense
-    in main_elevated(). Raises if the game would not work afterwards."""
+    in set_up(). Raises if the game would not work afterwards."""
     _install(gwent, status, progress)
+    if in_wine() and not _wine_prepared():
+        _prepare_wine()
     if leftovers():
         status("Removing what the old launcher left behind...")
         _clean_up()
 
 
-def run_as_admin(gwent):
-    """Run this program again as administrator with --setup and wait for it.
-    Raises with a message for the player if it did not work."""
+def run_as_admin(*args):
+    """Run this program again as administrator with these arguments and wait for it. It has to
+    report with report_to(). Raises with a message for the player if it did not work."""
     import ctypes
     from ctypes import wintypes
 
@@ -283,14 +324,14 @@ def run_as_admin(gwent):
 
     fd, result = tempfile.mkstemp(suffix=".json")
     os.close(fd)
-    args = ["--setup", gwent, result]
+    args = [*args, result]
     if not getattr(sys, "frozen", False):
         args.insert(0, os.path.abspath(sys.argv[0]))
     info = Info(cbSize=ctypes.sizeof(Info), fMask=0x40, lpVerb="runas", lpFile=sys.executable,   # 0x40: keep hProcess
                 lpParameters=subprocess.list2cmdline(args), nShow=0)
     try:
         if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(info)):
-            raise RuntimeError("Setup needs your permission once. Press the button again and choose Yes.")
+            raise RuntimeError("This needs your permission once. Press the button again and choose Yes.")
         ctypes.windll.kernel32.WaitForSingleObject(wintypes.HANDLE(info.hProcess), 0xFFFFFFFF)
         ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(info.hProcess))
         with open(result, encoding="utf-8") as f:
@@ -304,16 +345,21 @@ def run_as_admin(gwent):
         os.remove(result)
 
 
-def main_elevated(gwent, result):
-    """Entry point of the --setup process."""
+def set_up(gwent):
+    """The part that needs administrator rights. Entry point of the --setup process."""
+    if not validate_gwent_install(gwent):
+        raise RuntimeError("Not a Gwent folder: " + gwent)
+    run(gwent)
+    # Always: with administrator rights, is_writable() can't tell whether the
+    # player could write there.
+    _allow_saving(gwent)
+
+
+def report_to(result, function, *args):
+    """Call function(*args) and tell the process that waits in run_as_admin() how it went."""
     error = None
     try:
-        if not validate_gwent_install(gwent):
-            raise RuntimeError("Not a Gwent folder: " + gwent)
-        run(gwent)
-        # Always: with administrator rights, is_writable() can't tell whether the
-        # player could write there.
-        _allow_saving(gwent)
+        function(*args)
     except Exception as e:
         error = str(e) or repr(e)
     with open(result, "w", encoding="utf-8") as f:

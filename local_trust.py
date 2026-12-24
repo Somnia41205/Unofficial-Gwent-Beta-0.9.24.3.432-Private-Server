@@ -1,38 +1,18 @@
 """
-Locally generated TLS certs for the launchers and the server host.
+The TLS certificate of a server, and what older launchers did with certificates.
 
-WHY THIS EXISTS
----------------
-Up to v1.0.3 every component used the repo's `Nginx/conf/fake.crt`, and the
-Windows launcher installed it into LocalMachine\\Root once and never removed
-it. That cert is CA:TRUE and its private key was public in the repo, so anyone
-could mint certificates for ANY site that those PCs would silently trust.
+Launchers up to v1.0.3 only talk to a server that calls itself GOG, so a server needs a
+certificate for them. Every server makes its own (ensure_persistent_cert) and nothing has to trust
+it: those launchers don't check it, newer ones don't use it.
 
-Now no shared key exists anywhere. Every machine makes its own:
-
-  * Windows launcher: a fresh key + cert per launcher session
-    (generate_session_cert). The key is deleted from disk as soon as the local
-    HTTPS proxy has loaded it, and the cert is only trusted while a game
-    session runs (trust_cert / remove_our_certs).
-  * Linux launcher: a persistent per-machine cert (ensure_persistent_cert),
-    trusted only inside the launcher's own Wine prefix.
-  * GwentServerHost: a persistent per-host cert for its nginx + server, which
-    it publishes (public half only) to a locked ProgramData folder so the
-    Windows launcher on the same PC can trust it during host-mode sessions.
+Older Windows launchers installed certificates into LocalMachine\\Root, up to v1.0.3 even one whose
+private key was public. ps_removal_snippet() removes them.
 
 Requires the `cryptography` package (bundled by PyInstaller).
-
-Dev helper:  python local_trust.py --dev-cert Nginx/conf
-    writes a fresh, gitignored fake.crt/fake.key pair for running from source.
 """
 
 import os
-import shutil
-import subprocess
-import sys
 from datetime import datetime, timedelta, timezone
-
-_SW_HIDE = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
 
 # Subject of the certs we make now, and of the released legacy cert. Nothing
 # legitimate uses a gog.com name as a ROOT, so matching on it is safe.
@@ -45,11 +25,9 @@ LEGACY_THUMBPRINTS = (
     "C4C00A5E29304B961B176E6F5F2DBB0902319F75",
 )
 
-# Admin-only folder shared by the launcher (crash-recovery script) and the
-# server host (published host cert).
+# Where older launchers kept their recovery script and a server's certificate.
 SHARED_DIR = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"),
                           "GwentBetaRestoration")
-HOST_CERT_PUBLISHED = os.path.join(SHARED_DIR, "host.crt")
 
 # Names of every certificate a launcher version has installed.
 INSTALLED_NAMES = ("*.gog.com", "seawolf-config.gog.com")
@@ -157,21 +135,9 @@ def _usable(cert_path, key_path, min_days_left=30):
         return False
 
 
-def generate_session_cert(out_dir, log_path=None):
-    """Windows launcher: brand-new pair for this launcher session. The caller
-    deletes the key once the proxy has loaded it. Returns (cert, key)."""
-    cert, key = _make_cert(days=30)
-    cert_path = os.path.join(out_dir, "session.crt")
-    key_path = os.path.join(out_dir, "session.key")
-    _write_pair(cert, key, cert_path, key_path)
-    _log(log_path, f"generated session cert serial={cert.serial_number:x}")
-    return cert_path, key_path
-
-
 def ensure_persistent_cert(cert_dir, log_path=None, days=825, basename="fake"):
-    """Linux launcher / server host: reuse this machine's own pair if it is
-    still good, otherwise make a new one. Files are <basename>.crt/.key so
-    existing configs (nginx, server.py's GWENT_CERT_DIR) keep working.
+    """Reuse this machine's own pair if it is still good, otherwise make a new
+    one. Files are <basename>.crt/.key, as server.py expects them.
     Returns (cert_path, key_path, created)."""
     cert_path = os.path.join(cert_dir, basename + ".crt")
     key_path = os.path.join(cert_dir, basename + ".key")
@@ -189,9 +155,7 @@ def ensure_persistent_cert(cert_dir, log_path=None, days=825, basename="fake"):
 def ps_removal_snippet():
     """PowerShell that deletes every cert we ever installed from
     LocalMachine\\Root (the only store any launcher version wrote to; touching
-    CurrentUser\\Root can raise an unsuppressable confirmation dialog).
-    Shared by the live cleanup and the boot-time recovery script so the two
-    can never drift apart."""
+    CurrentUser\\Root can raise an unsuppressable confirmation dialog)."""
     thumbs = ",".join(f"'{t}'" for t in LEGACY_THUMBPRINTS)
     # @(...) matters: deleting while the store is still being listed stops
     # after the first certificate.
@@ -201,93 +165,3 @@ def ps_removal_snippet():
         f"@({thumbs}) -contains $_.Thumbprint }}) | Remove-Item -Force"
     )
 
-
-def remove_our_certs(log_path=None, extra_files=()):
-    """Remove every cert this launcher (any version) put in the Root store.
-    Idempotent. Also deletes stray cert copies older launchers left on disk."""
-    if sys.platform != "win32":
-        return
-    try:
-        r = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-             ps_removal_snippet()],
-            capture_output=True, text=True, timeout=30, creationflags=_SW_HIDE)
-        _log(log_path, f"remove certs (powershell) rc={r.returncode} {r.stderr.strip()[:200]}")
-    except Exception as e:
-        _log(log_path, f"remove certs (powershell) failed: {e}")
-    # Fallback by thumbprint in case PowerShell is unavailable/locked down.
-    for t in LEGACY_THUMBPRINTS:
-        try:
-            subprocess.run(["certutil", "-delstore", "root", t],
-                           capture_output=True, timeout=15, creationflags=_SW_HIDE)
-        except Exception:
-            pass
-    for p in extra_files:
-        try:
-            if p and os.path.isfile(p):
-                os.remove(p)
-                _log(log_path, f"deleted leftover {p}")
-        except Exception:
-            pass
-
-
-def trust_cert(cert_path, log_path=None):
-    """Add cert_path to LocalMachine\\Root for the duration of a session."""
-    if sys.platform != "win32" or not cert_path or not os.path.isfile(cert_path):
-        _log(log_path, f"trust skipped, cert not found: {cert_path}")
-        return False
-    try:
-        r = subprocess.run(["certutil", "-addstore", "root", cert_path],
-                           capture_output=True, text=True, timeout=30,
-                           creationflags=_SW_HIDE)
-        _log(log_path, f"trust {os.path.basename(cert_path)} certutil rc={r.returncode}")
-        return r.returncode == 0
-    except Exception as e:
-        _log(log_path, f"trust failed: {e}")
-        return False
-
-
-# ---------------------------------------------------------------------------
-# Shared admin-only folder (Windows)
-# ---------------------------------------------------------------------------
-def lock_shared_dir():
-    """SHARED_DIR: owner Administrators, SYSTEM + Administrators full control,
-    Users read/execute, no inherited ACEs, so a standard user can't swap the
-    recovery script or the published host cert."""
-    if sys.platform != "win32":
-        return
-    os.makedirs(SHARED_DIR, exist_ok=True)
-    subprocess.run(["icacls", SHARED_DIR, "/setowner", "*S-1-5-32-544", "/T", "/C", "/Q"],
-                   capture_output=True, creationflags=_SW_HIDE)
-    subprocess.run(["icacls", SHARED_DIR, "/inheritance:r",
-                    "/grant:r", "*S-1-5-18:(OI)(CI)F",
-                    "/grant:r", "*S-1-5-32-544:(OI)(CI)F",
-                    "/grant:r", "*S-1-5-32-545:(OI)(CI)RX",
-                    "/C", "/Q"],
-                   capture_output=True, creationflags=_SW_HIDE)
-    # Files take their access from the folder. Granting (OI)(CI) on the files
-    # themselves (/T above) leaves them with no access for anyone.
-    subprocess.run(["icacls", os.path.join(SHARED_DIR, "*"), "/reset", "/T", "/C", "/Q"],
-                   capture_output=True, creationflags=_SW_HIDE)
-
-
-def publish_host_cert(cert_path, log_path=None):
-    """Server host: copy the PUBLIC cert to the shared folder, where the
-    Windows launcher on this PC picks it up in host mode."""
-    if sys.platform != "win32":
-        return
-    try:
-        lock_shared_dir()
-        shutil.copyfile(cert_path, HOST_CERT_PUBLISHED)
-        lock_shared_dir()
-        _log(log_path, f"published host cert -> {HOST_CERT_PUBLISHED}")
-    except Exception as e:
-        _log(log_path, f"publish host cert failed: {e}")
-
-
-if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--dev-cert":
-        c, k, created = ensure_persistent_cert(sys.argv[2])
-        print(("created " if created else "kept existing ") + c + " / " + k)
-    else:
-        print("usage: python local_trust.py --dev-cert <dir>")

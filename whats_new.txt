@@ -1,0 +1,6 @@
+Ranked play with seasons, ranks and rewards
+AI opponents when nobody else is searching
+Arena, daily quests and the Midwinter Hunt
+See who is online, chat with friends
+Host your own server right from the launcher
+The launcher now keeps itself up to date

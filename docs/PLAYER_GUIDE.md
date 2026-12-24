@@ -1,20 +1,9 @@
 # Playing on a Private Server
 
-A quick guide to using the **Gwent Beta Restoration** launcher. If a friend
-gave you the launcher and a server to play on, this, plus the game files, are all you need.
+A quick guide to the **Gwent Beta** launcher. You need two things:
 
-The launcher does everything for you — it sets up the connection,
-finds the game, and starts it. You just pick a name, put in the server ip, and press Play.
-
----
-
-## What you need to play
-- The game files:
-  - The complete vanilla game files: **Gwent v0.9.24.3.432**
-  
-- The launcher file:
-  - **Windows:** `GwentBetaLauncher.exe`
-  - **Linux / Steam Deck:** `GwentBetaLauncher-Linux.tar.gz`
+- The complete vanilla game files of **Gwent v0.9.24.3.432**. The launcher doesn't download them.
+- `GwentBetaLauncher.exe` from the [latest release](../../../releases/latest)
 
 ---
 
@@ -22,61 +11,50 @@ finds the game, and starts it. You just pick a name, put in the server ip, and p
 
 ### Windows
 
-1. **Open `GwentBetaLauncher.exe`.** It doesn't need to run as administrator.
-   Windows asks for permission once if the launcher has to add files to a
-   protected game folder, or to remove what an older launcher left behind.
-2. **Game folder:** Click **Browse** and point it at the folder containing `Gwent.exe`.
-3. **Create an account:** on the **Create account** tab, type the username you
-   want to play as. (Leave "Start with full collection…" checked unless you'd
-   rather start from scratch.)
-4. Click **Install & Play.**
+1. **Open `GwentBetaLauncher.exe`.** It doesn't need to run as administrator. Windows asks for permission once if
+   the launcher has to add files to a protected game folder, or to remove what an older launcher left behind.
+2. **Your game:** if it wasn't found, click **Browse** and choose the folder with `Gwent.exe`.
+3. **Server:** leave it on **Community** to meet most players. **This PC** starts a server of your own. **Other** is
+   for the server of a friend, who tells you the address.
+4. **Player name:** choose one, and leave the switch below on unless you want to start without cards.
+5. Click **Install and play**, then **PLAY**.
 
-That's it. The launcher configures everything, starts Gwent, and you'll land in
-the game signed in as your new account.
+### Linux and Steam Deck
 
-### Linux / Steam Deck
+It is the same file. Proton, the part of Steam that runs Windows games, starts it and brings Vulkan along. You don't
+need a password or a terminal.
 
-1. On a Steam Deck, switch to **Desktop Mode** first.
-2. Extract the archive and run it (no `chmod` needed — the archive keeps the
-   file runnable):
-   ```bash
-   tar -xf GwentBetaLauncher-Linux.tar.gz
-   ./GwentBetaLauncher-Linux
-   ```
-3. It will ask for your password (it needs it to set up the connection). The
-   first run also installs wine if it's missing, so give it a few minutes.
-4. From here it's the same as Windows: choose a game folder, create your account, enter the server url/ip, and press **Install & Play.**
+1. On a Steam Deck, switch to **Desktop Mode**. Download `GwentBetaLauncher.exe`.
+2. In Steam: **Games → Add a Non-Steam Game to My Library → Browse**, choose the file.
+3. Right-click the new entry → **Properties → Compatibility** → tick **Force the use of a specific Steam Play
+   compatibility tool** and choose the newest Proton.
+4. Start it and go on as on Windows. Your files are on drive **Z:**, for example `Z:\home\deck\...`.
+
+This way is new in version 2.0. If something doesn't work, tell us on Discord. The Linux launcher of v1.0.3 can still
+play in the meantime.
+
+Lutris, Bottles and Heroic work the same way. With plain Wine, install DXVK as well, or the game may run slowly.
 
 ---
 
 ## After the first time
 
-Just open the launcher and press **PLAY**. It remembers your account and your
-game install.
+Open the launcher and press **PLAY**. It installs new versions of itself and of the mod on its own.
 
-If you ever reinstall your PC or move to another computer, use the **Sign in**
-tab and enter your **User ID** (see below) to get your account back on the server, but given you can start with all the cards and trinkets, easier just to make a new account.
+**Settings** shows your **User ID**. You need it to sign in to your account on another PC (choose **I have an
+account** there). It works like a password, so keep it to yourself.
 
----
-
-## Playing
-
-Create, or select a deck, maybe change your avatar and border, click start matchmaking and play.
-
-(For the full list of what's available and what isn't, see `FEATURES.md`.)
+Every server has its own accounts. The launcher remembers all of yours, so you can switch between servers in the
+settings at any time.
 
 ---
 
 ## If something goes wrong
 
-**"Setup needs your permission once" (Windows).**
-Press the button again and choose **Yes** when Windows asks.
-
-**The game won't connect / you get signed out.**
-Close the game and run the launcher again - it reinstalls the connection setup
-each time it launches, which fixes most connection issues. Make sure the host's
-server is actually up.
-
-**It can't find the game.**
-Click **Browse** and point it at the folder that contains `Gwent.exe`, or leave
-the folder blank to let the launcher download a fresh copy.
+- **"This needs your permission once."** Press the button again and choose **Yes** when Windows asks.
+- **"No answer from the server."** It may be offline. If the list of players is empty too, try again later. On a
+  friend's server, check that it is running and that the address is right.
+- **The game doesn't start or behaves oddly.** Press **Check and repair** in the settings.
+- **It can't find the game.** Choose the folder that contains `Gwent.exe`.
+- **You still have the old launcher (v1.0.3 or older).** It keeps working, but it can't update itself. Download the
+  new one once; it takes over your account and removes what the old one changed on your PC.

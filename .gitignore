@@ -9,8 +9,6 @@ __pycache__/
 gwent.db
 data_*.json
 *.log
-Nginx/logs/
-Nginx/temp/
 
 # --- Stale / do-not-ship artifacts ---
 *.OLD-STALE-DO-NOT-USE
@@ -18,8 +16,7 @@ Nginx/temp/
 # --- Local notes (not for publishing) ---
 reddit_post.md
 deploy/static/users/_gog_request_id=afd981df8ddffb1b&ids=50069134988124048.json
-Nginx/html/users/_gog_request_id=afd981df8ddffb1b&ids=50069134988124048.json
 
 # --- TLS: every machine generates its own (local_trust.py). Never commit keys. ---
 *.key
-Nginx/conf/fake.crt
+fake.crt
