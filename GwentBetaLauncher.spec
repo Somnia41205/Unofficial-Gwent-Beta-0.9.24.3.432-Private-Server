@@ -2,13 +2,25 @@
 # The whole launcher in one file, with the server for the page "Host". Build it with release.py.
 
 import os
+import re
+
+from PyInstaller.utils.win32 import versioninfo as v
+
+# Windows shows this name in its messages and when it asks for permission.
+with open('launcher.py', encoding='utf-8') as f:
+    version = re.search(r'^VERSION = "(.+)"', f.read(), re.M).group(1)
+numbers = (*map(int, version.split('.')), 0)
+info = v.VSVersionInfo(ffi=v.FixedFileInfo(filevers=numbers, prodvers=numbers), kids=[
+    v.StringFileInfo([v.StringTable('040904B0', [v.StringStruct(*s) for s in (
+        ('FileDescription', 'Gwent Open Beta'), ('ProductName', 'Gwent Open Beta'),
+        ('FileVersion', version), ('ProductVersion', version))])]),
+    v.VarFileInfo([v.VarStruct('Translation', [1033, 1200])])])
 
 datas = [
     ('GwentBetaRestorationMod/GwentBetaRestorationMod.dll', '.'),
     ('settings', 'settings'),
     ('server_host.txt', '.'),
-    ('whats_new.txt', '.'),
-    ('art/background.jpg', 'art'), ('art/emblem.png', 'art'), ('art/launcher.ico', 'art'),
+    ('art/launcher.ico', 'art'),
     # The server, see host.py. The card data comes from the player's own game.
     ('deploy/static/card_definitions', 'static/card_definitions'), ('deploy/static/game', 'static/game'),
     ('deploy/rewards.json', '.'),
@@ -30,4 +42,4 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name='GwentBetaLauncher', icon='art/launcher.ico', upx=False,
-          console=False, version=None)
+          console=False, version=info)

@@ -93,9 +93,10 @@ def _patiently(function, *args):
             time.sleep(0.25)
 
 
-def install(update, exe, progress=None):
-    """Download the update, check it and put it in place of exe (this program). Starts it, and goes
-    back to the old one if it does not come up. When this returns, this process should quit."""
+def install(update, exe, progress=None, hidden=False):
+    """Download the update, check it and put it in place of exe (this program). Starts it, without its
+    window if hidden, and goes back to the old one if it does not come up. When this returns, this
+    process should quit."""
     new, old, started = exe + ".new", exe + ".old", exe + ".started"
     try:
         download_file(update["url"], new, progress)
@@ -116,16 +117,17 @@ def install(update, exe, progress=None):
         if os.path.exists(new):
             _patiently(os.remove, new)
 
-    if not _comes_up(exe, started):
+    if not _comes_up([exe, "--updated"] + ["--hidden"] * hidden, started):
         _patiently(os.replace, old, exe)
         raise RuntimeError("The new version did not start, so the old one was kept.")
 
 
-def _comes_up(exe, started):
-    """Start the new version and wait until it says so in the file started."""
+def _comes_up(command, started):
+    """Start the new version and wait until it says so in the file started. These arguments are fixed:
+    installed launchers start every later version with them."""
     try:
         # A one-file program must not inherit the unpacked files of its parent.
-        child = subprocess.Popen([exe, "--updated"], env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
+        child = subprocess.Popen(command, env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
     except OSError:     # not a program, or a virus scanner doesn't let it
         return False
     for _ in range(600):

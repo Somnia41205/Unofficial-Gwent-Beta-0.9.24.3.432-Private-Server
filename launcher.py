@@ -5,7 +5,7 @@ Gwent open beta launcher for Windows, and for Linux in Proton or Wine.
   - First start: find Gwent, create an account or sign in to one.
   - "Play": bring the mod up to date, save the login for it, start the game.
   - "Host": run a private server on this PC (host.py).
-  - The launcher updates itself (updater.py).
+  - The launcher updates itself (updater.py), unless the player doesn't want that.
 
 The mod connects the game to the server by itself (DirectConnect.cs), so nothing here touches
 the network settings, certificates or services of the PC. Everything that is changed is in
@@ -24,13 +24,16 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
+import traceback
 import urllib.error
 import urllib.request
 import webbrowser
 
 import game_setup
 import host
+import report
+import tray
 import ui
 import updater
 from game_setup import validate_gwent_install
@@ -38,11 +41,15 @@ from game_setup import validate_gwent_install
 VERSION = "2.0.0"
 SERVER_PORT = 8448      # DIRECT_PORT in server.py
 THIS_PC = host.THIS_PC
-PROJECT = updater.RELEASES.rsplit("/", 1)[0]
-WIDTH, HEIGHT = 1060, 680
-PAGES = (("play", "Play", "play"), ("host", "Host", "host"), ("settings", "Settings", "settings"))
-ONLINE_REFRESH = 15         # seconds
+TITLE = "Gwent Open Beta"
+WIDTH, HEIGHT = 600, 440
+LEFT, COLUMN, RIGHT = 24, 124, WIDTH - 24       # where labels and controls begin, and where the page ends
+BOTTOM = HEIGHT - 72                            # above it is the page, below it what is going on
+PAGES = (("play", "Play"), ("host", "Host"), ("settings", "Settings"))
+ONLINE_REFRESH, IN_BACKGROUND = 15, 30          # seconds
 UPDATE_CHECK = 1800         # seconds, while the launcher stays open
+QUIET = 600                 # seconds before the same player is announced again
+MODES = {"quick": "casual", "ranked": "ranked", "pro_ladder": "ranked", "arena": "arena"}
 
 
 def _community_server():
@@ -65,6 +72,7 @@ COMMUNITY = _community_server()
 DATA_DIR = os.path.join(os.environ.get("USERPROFILE") or os.path.expanduser("~"), "AppData", "LocalLow",
                         "CDProjektRED", "Gwent", "Gwent Beta Launcher")
 CONFIG_FILE = os.path.join(DATA_DIR, "gwent_launcher.json")
+LOG_FILE = os.path.join(DATA_DIR, "launcher.log")
 # Read by the mod (DirectConnect.cs)
 LOGIN_FILE = os.path.join(os.path.dirname(DATA_DIR), "Gwent Beta Restoration", "login.json")
 
@@ -74,18 +82,20 @@ GWENT_FOLDERS = [drive + ":" + folder + "Gwent The Witcher Card Game" for drive 
 
 
 # ---------------------------------------------------------------------------
-# Settings, account and server (no window)
+# Settings, accounts and server (no window)
 # ---------------------------------------------------------------------------
 def load_config():
-    """{"gwent_path", "server_ip", "username", "user_id", "accounts": {server: {"username", "user_id"}}}
-    The first four are what launchers up to v1.0.3 use: the server in use and the account there."""
+    """{"gwent_path", "server_ip", "username", "user_id", "code", "accounts": {server: [account, ...]},
+     "auto_update", "tell_searching", "background"}
+    server_ip, username and user_id are what launchers up to v1.0.3 use: the server and the account in
+    use. That account is also the first one in "accounts" of its server."""
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
             cfg = json.load(f)
     except (OSError, ValueError):
         cfg = {}
     if "user_id" in cfg and "server_ip" in cfg:
-        remember_account(cfg, cfg["user_id"], cfg["username"])
+        use_account(cfg, {k: cfg[k] for k in ("username", "user_id", "code") if k in cfg})
     return cfg
 
 
@@ -95,22 +105,31 @@ def save_config(cfg):
         json.dump(cfg, f, indent=2)
 
 
-def remember_account(cfg, user_id, username):
-    cfg.update(user_id=user_id, username=username)
-    cfg.setdefault("accounts", {})[cfg["server_ip"]] = {"username": username, "user_id": user_id}
+def accounts(cfg):
+    """The accounts on the server in use that this launcher knows, the last one used first."""
+    return cfg.get("accounts", {}).get(cfg.get("server_ip"), [])
+
+
+def use_account(cfg, account):
+    """account: {"username", "user_id", "code"}; older servers have no codes."""
+    cfg.pop("code", None)
+    cfg.update(account)
+    others = [a for a in accounts(cfg) if a["user_id"] != account["user_id"]]
+    cfg.setdefault("accounts", {})[cfg["server_ip"]] = [account, *others]
 
 
 def use_server(cfg, server):
     """Switch to a server and the account there. False if there is none yet."""
     cfg["server_ip"] = server
-    for key in ("user_id", "username"):
+    for key in ("user_id", "username", "code"):
         cfg.pop(key, None)
-    cfg.update(cfg.get("accounts", {}).get(server, {}))
+    if accounts(cfg):
+        use_account(cfg, accounts(cfg)[0])
     return "user_id" in cfg
 
 
 def server_name(server):
-    return {COMMUNITY: "Community server", THIS_PC: "My server on this PC"}.get(server, server)
+    return {COMMUNITY: "the community server", THIS_PC: "your own server"}.get(server, server)
 
 
 def server_data(cfg):
@@ -122,17 +141,31 @@ def server_data(cfg):
     return os.path.join(os.path.dirname(DATA_DIR), "Gwent Beta Server")
 
 
+def shorten(path):
+    drive, folder = os.path.splitdrive(path)[0], os.path.basename(path)
+    return path if len(path) <= 68 else os.path.join(drive + os.sep, "...", folder)
+
+
 def find_gwent():
     return next((path for path in GWENT_FOLDERS if validate_gwent_install(path)), None)
 
 
 def write_login(cfg):
     login = {"server": cfg["server_ip"], "username": cfg["username"], "user_id": str(cfg["user_id"])}
-    if "ai_opponents" in cfg:   # chosen in an older launcher; now it is a setting in the game
-        login["ai_opponents"] = cfg["ai_opponents"]
+    for key in ("code", "ai_opponents"):    # the second was chosen in an older launcher; now it is a setting in the game
+        if key in cfg:
+            login[key] = cfg[key]
     os.makedirs(os.path.dirname(LOGIN_FILE), exist_ok=True)
     with open(LOGIN_FILE, "w", encoding="utf-8") as f:
         json.dump(login, f, indent=2)
+
+
+def log(text):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 200_000:
+        os.replace(LOG_FILE, LOG_FILE + ".old")
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + text + "\n")
 
 
 class ServerError(Exception):
@@ -161,26 +194,31 @@ def ask_server(server, path, body=None):
         raise ServerError("No answer from the server. It may be offline, or too old for this launcher.") from None
 
 
+def _account(answer):
+    return {"username": answer["username"], "user_id": answer["id"], **({"code": answer["code"]} if "code" in answer else {})}
+
+
 def register_user(server, username, full_collection):
-    data = ask_server(server, "/register", {"username": username, "full_collection": full_collection})
-    return data["id"], data["username"]
+    return _account(ask_server(server, "/register", {"username": username, "full_collection": full_collection}))
 
 
-def login_user(server, username, user_id):
-    data = ask_server(server, "/login", {"username": username, "id": user_id, "launcher": VERSION})
-    return data["id"], data["username"]
+def login_user(server, secret):
+    """secret: the sign-in code, or the user ID if the account was only used with launchers up to v1.0.3."""
+    secret = str(secret)
+    return _account(ask_server(server, "/login", {"id" if secret.isdigit() else "code": secret, "launcher": VERSION}))
 
 
-def describe_online(players):
-    """The title of the list of players and (name, what they do) for each."""
+def describe_online(players, searching=()):
+    """The title of the list of players and (name, what they do) for each. searching also has those
+    who don't want to be seen, without a name."""
+    players = players + [{"name": "Someone", "status": "searching:" + p["type"]} for p in searching if not p["name"]]
     if not players:
-        return "Nobody is playing right now", []
-    queues = {"quick": "casual", "ranked": "ranked", "pro_ladder": "ranked", "arena": "Arena"}
+        return "Nobody is playing right now.", []
     lines = []
     for p in players:
-        kind, _, queue_ = p["status"].partition(":")
+        kind, _, mode = p["status"].partition(":")
         lines.append((p["name"], {"menus": "in the menus", "playing": "playing"}.get(kind)
-                      or "looking for a match (%s)" % queues.get(queue_, queue_)))
+                      or "looking for a match (%s)" % MODES.get(mode, mode)))
     return "1 player online" if len(players) == 1 else "%d players online" % len(players), lines
 
 
@@ -196,48 +234,17 @@ def start_game(gwent):
             kernel32.SetDllDirectoryW(sys._MEIPASS)
 
 
-def whats_new():
-    try:
-        with open(os.path.join(game_setup.BUNDLE_DIR, "whats_new.txt"), encoding="utf-8") as f:
-            return [line.strip() for line in f if line.strip()]
-    except OSError:
-        return []
-
-
 # ---------------------------------------------------------------------------
 # The window
 # ---------------------------------------------------------------------------
-class PageButton(ui.Control):
-    """An entry of the bar on the left."""
-
-    def __init__(self, canvas, y, text, icon, active, command):
-        super().__init__(canvas, 14, y, 172, 42)
-        self.active, self.icon, self.command = active, icon, command
-        self.back = canvas.image(14, y, "", tag=self.tag)
-        self.sign = canvas.image(41, y + 21, "", anchor="center", tag=self.tag)
-        self.label = canvas.text(64, y + 20, text, 15, anchor="w", tag=self.tag)
-        self.listen()
-        self.draw()
-
-    def draw(self):
-        c = self.canvas
-        fill, opacity = ("#4a3824", .95) if self.active else ("#2a2119", .9 if self.over else 0)
-        c.itemconfig(self.back, image=c.shape(172, 42, 8, fill, "#ffffff" if self.marked else None, opacity))
-        c.itemconfig(self.sign, image=c.icon(self.icon, 19, ui.GOLD if self.active or self.over else ui.DIM))
-        c.itemconfig(self.label, fill=ui.TEXT if self.active or self.over else ui.DIM)
-
-    def press(self):
-        self.command()
-
-
 class Launcher(tk.Tk):
-    def __init__(self):
+    def __init__(self, hidden=False):
         super().__init__()
         self.withdraw()
-        self.title("Gwent Open Beta")
+        self.title(TITLE)
         self.iconbitmap(default=ui.resource("launcher.ico"))
         self.resizable(False, False)
-        self.canvas = c = ui.Canvas(self, WIDTH, HEIGHT, ui.resource("background.jpg"))
+        self.canvas = c = ui.Canvas(self, WIDTH, HEIGHT)
         c.pack()
         self.geometry("+%d+%d" % ((self.winfo_screenwidth() - c.px(WIDTH)) // 2,
                                   max(0, (self.winfo_screenheight() - c.px(HEIGHT)) // 2 - 40)))
@@ -246,16 +253,23 @@ class Launcher(tk.Tk):
         self.page = None
         self.busy = None                # what is going on: "setup", "game", "update" or None
         self.status = ("", ui.DIM)
+        self.trouble = False            # the status is an error, not just a hint
         self.progress = None
-        self.players = None             # the last answer of the server: a list, or an error text
+        self.online = None              # the last answer of the server: {"players", "searching"}, or an error text
+        self.announced = {}             # who was looking for a match, and when that was last seen
         self.newer = None               # a newer version, if there is one
         self.failed = None              # the version that could not be installed
         self._calls = queue.Queue()
         self._run_calls()
+        self.tray = tray.Tray(CONFIG_FILE, ui.resource("launcher.ico"), TITLE, lambda: self.in_window(self.come_forward),
+                              lambda: self.in_window(self.quit_launcher))
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.show("play" if "user_id" in self.cfg and self.cfg.get("gwent_path") else "setup")
         ui.dark_title_bar(self)
-        self.deiconify()
+        if not hidden:
+            self.deiconify()
+        elif not (self.cfg.get("background") and self.tray.show()):
+            self.iconify()
         self.after(100, self.look_for_update)
         self.after(200, self.refresh_online)
 
@@ -280,6 +294,8 @@ class Launcher(tk.Tk):
                 result = work()
             except Exception as e:
                 error = str(e) or repr(e)
+                if not isinstance(e, ServerError):
+                    log(traceback.format_exc())
             self.in_window(done, result, error)
         threading.Thread(target=thread, daemon=True).start()
 
@@ -289,10 +305,18 @@ class Launcher(tk.Tk):
         self.say(text, busy=what)
 
     def say(self, text, color=ui.DIM, part=None, busy=False):
-        """Show what is going on, on the page that has a place for it."""
-        self.status, self.progress = (text, color), part
+        """Show what is going on, below the page."""
+        if text and text != self.status[0]:
+            log(text)
+        self.status, self.progress, self.trouble = (text, color), part, False
         if busy is not False:
             self.busy = busy
+        self.draw_status()
+
+    def fail(self, error, busy=False):
+        """Something went wrong. The player can copy a report about it."""
+        self.say(error, ui.RED, busy=busy)
+        self.trouble = True
         self.draw_status()
 
     def say_from_thread(self, text):
@@ -301,289 +325,222 @@ class Launcher(tk.Tk):
     def show_download(self, done, total):
         self.in_window(self.say, self.status[0], ui.DIM, done / total if total else None)
 
+    def report_callback_exception(self, *error):
+        """tkinter would print it, but the finished program has nowhere to print to."""
+        log("".join(traceback.format_exception(*error)))
+
     # ---- pages
-    def show(self, page):
+    def show(self, page, *more):
         self.page = page
-        self.draw_status = lambda: None
+        c = self.canvas
+        c.new_page()
+        x = LEFT
+        for name, text in PAGES if page != "setup" else ():
+            x = ui.Tab(c, x, 10, text, name == page, lambda n=name: self.show(n)).right + 22
+        newer = ui.Link(c, RIGHT, 26, "", lambda: self.install_update(asked=True), anchor="e")
+        c.line(44)
+        c.line(BOTTOM)
+        bar = ui.Progress(c, BOTTOM)
+        status = c.text(LEFT, 0, "", anchor="w", width=380 if page in ("play", "setup") else RIGHT - LEFT)
+        copy = ui.Link(c, LEFT, HEIGHT - 26, "Copy report", self.copy_report)
         self.draw_online = lambda: None
-        self.canvas.new_page(dim=page in ("host", "settings"))
-        if page != "setup":
-            self.sidebar()
-        getattr(self, "page_" + page)()
-        self.draw_status()
-        self.draw_online()
-
-    def sidebar(self):
-        c = self.canvas
-        c.image(0, 0, c.shape(200, HEIGHT, 0, "#0f0c0a", None, .78))
-        c.image(100, 74, c.file(ui.resource("emblem.png"), 84), anchor="center")
-        c.text(100, 138, "GWENT", 27, ui.GOLD, bold=True, title=True, anchor="center")
-        c.text(100, 162, "OPEN BETA 0.9.24", 10, ui.DIM, anchor="center")
-        for i, (name, text, icon) in enumerate(PAGES):
-            PageButton(c, 196 + 48 * i, text, icon, name == self.page, lambda n=name: self.show(n))
-        c.text(24, HEIGHT - 62, self.cfg.get("username", ""), 14, bold=True, width=164)
-        c.text(24, HEIGHT - 40, server_name(self.cfg.get("server_ip", "")), 11, ui.DIM, width=164)
-
-    def page_play(self):
-        c = self.canvas
-        c.text(232, 34, "Welcome back, " + self.cfg["username"], 29, title=True)
-        dot = c.image(241, 88, "", anchor="center")
-        line = c.text(254, 79, "", 13, ui.DIM)
-        news = whats_new()
-        if news:
-            c.panel(232, 124, 330, 58 + 25 * len(news))
-            c.text(252, 140, "New in version " + VERSION, 15, ui.GOLD, bold=True)
-            for i, text in enumerate(news):
-                c.image(258, 180 + 25 * i, c.icon("dot", 5, ui.GOLD), anchor="center")
-                c.text(270, 170 + 25 * i, text, 12.5, width=285)
-        draw_list = self.player_list(792, 34, 236, 500)
-
-        c.panel(232, 554, 796, 92, .88)
-        status = c.text(256, 600, "", 13.5, anchor="w", width=480)
-        bar = ui.Progress(c, 256, 626, 480)
-        button = ui.Button(c, 788, 570, 220, 60, "PLAY", self.play, "gold", 21)
-
-        def draw_online():
-            draw_list()
-            ok = isinstance(self.players, list)
-            c.itemconfig(dot, image=c.icon("dot", 9, ui.GREEN if ok else ui.RED if self.players else ui.DIM))
-            c.itemconfig(line, text=server_name(self.cfg["server_ip"]) + (
-                "" if ok else ", connecting..." if self.players is None else " doesn't answer"))
-        self.draw_online = draw_online
+        self.idle_text = ""
+        draw_page = getattr(self, "page_" + page)(*more)
 
         def draw_status():
             text, color = self.status
-            c.itemconfig(status, text=text or "Ready to play.", fill=color)
+            c.itemconfig(status, text=text or self.idle_text, fill=color)
+            c.coords(status, c.px(LEFT), c.px((BOTTOM + HEIGHT) / 2 - (10 if self.trouble else 0)))
+            copy.show(self.trouble)
             bar.set(self.progress)
-            button.enable(self.busy is None)
-            button.set_text({None: "PLAY", "game": "PLAYING", "update": "UPDATING"}.get(self.busy, "WAIT"))
+            newer.set_text("Install version " + self.newer_version() if self.newer and self.busy != "update" else "")
+            draw_page()
         self.draw_status = draw_status
+        draw_status()
+        self.draw_online()
 
-    def player_list(self, x, y, w, h):
-        """A panel with the players on the server in use. Returns the function that fills it."""
+    def page_play(self):
         c = self.canvas
-        c.panel(x, y, w, h)
-        title = c.text(x + 20, y + 16, "", 15, ui.GOLD, bold=True, width=w - 40)
-        rows = (h - 60) // 42
+        self.idle_text = "%s on %s" % (self.cfg["username"], server_name(self.cfg["server_ip"]))
+        title = c.text(LEFT, 60, "", width=RIGHT - LEFT)
+        rows = (BOTTOM - 100) // 24
 
-        def draw():
+        def draw_online():
             c.delete("players")
-            if not isinstance(self.players, list):
-                c.itemconfig(title, text="Players online")
-                c.text(x + 20, y + 52, self.players or "", 12.5, ui.DIM, width=w - 40, tag="players")
-                return
-            heading, lines = describe_online(self.players)
-            c.itemconfig(title, text=heading)
+            if not isinstance(self.online, dict):
+                return c.itemconfig(title, text=self.online or "", fill=ui.DIM)
+            heading, lines = describe_online(self.online["players"], self.online.get("searching", ()))
+            c.itemconfig(title, text=heading, fill=ui.DIM)
             if len(lines) > rows:
                 lines = lines[:rows - 1] + [("and %d more" % (len(lines) - rows + 1), "")]
             for i, (name, doing) in enumerate(lines):
-                top = y + 52 + 42 * i
-                color = ui.GOLD if doing.startswith("looking") else ui.GREEN if doing == "playing" else ui.DIM
-                if doing:
-                    c.image(x + 25, top + 9, c.icon("dot", 8, color), anchor="center", tag="players")
-                c.text(x + 38, top, name, 13.5, tag="players")
-                c.text(x + 38, top + 19, doing, 11.5, ui.DIM, tag="players")
+                c.text(LEFT, 90 + 24 * i, name, tag="players")
+                c.text(LEFT + 200, 90 + 24 * i, doing, ui.TEXT if doing.startswith("looking") else ui.DIM, tag="players")
+        self.draw_online = draw_online
+
+        button = ui.Button(c, RIGHT - 130, BOTTOM + 15, 130, 42, "Play", self.play, main=True)
+
+        def draw():
+            button.enable(self.busy is None)
+            button.set_text({None: "Play", "game": "Playing", "update": "Updating"}.get(self.busy, "Wait"))
         return draw
 
-    def server_choice(self, x, y, w, command):
-        """The controls to choose a server. Returns the function that tells its address."""
+    def server_choice(self, y, use=None):
+        """The controls to choose a server. Returns a function that tells its address, or calls
+        use(address) as soon as one is chosen."""
         c, now = self.canvas, self.cfg.get("server_ip", COMMUNITY or THIS_PC)
+        c.text(LEFT, y + 10, "Server", ui.DIM, anchor="w")
         options = [(COMMUNITY, "Community")] * bool(COMMUNITY) + [(THIS_PC, "This PC"), ("", "Other")]
         known = now in dict(options)
-        address = ui.Field(c, x, y + 42, w, "" if known else now, "Address, from the person who runs the server", command)
-        about = c.text(x, y + 50, "", 12.5, ui.DIM, width=w)
 
-        def draw(value):
-            address.show(not value)
-            c.itemconfig(about, text={COMMUNITY: "The public server, where most players are.",
-                                      THIS_PC: "The launcher starts a server here. Friends can join it."}.get(value) if value else "")
-        choice = ui.Choice(c, x, y, w, options, now if known else "", draw)
-        draw(choice.value)
+        def chosen(value):
+            for control in other:
+                control.show(not value)
+            if use and value and value != now:
+                use(value)
+        choice = ui.Choice(c, COLUMN, y, options, now if known else "", chosen)
+        x, end = choice.right + 14, RIGHT - 58 * bool(use)
+        address = ui.Field(c, x, y - 5, end - x, "" if known else now, lambda: use and address.get() and use(address.get()))
+        other = [address] + ([ui.Button(c, RIGHT - 50, y - 5, 50, 30, "Use", address.press)] if use else [])
+        chosen(choice.value)
         return lambda: choice.value or address.get()
 
-    def page_setup(self):
-        """First start, or an account for another server."""
-        c, cfg = self.canvas, self.cfg
-        c.panel(44, 34, 500, 612, .90)
-        c.image(98, 86, c.file(ui.resource("emblem.png"), 60), anchor="center")
-        c.text(140, 52, "Welcome to Gwent", 27, title=True)
-        c.text(141, 90, "The open beta of 2018, online again", 13, ui.DIM)
+    def page_setup(self, selected=None):
+        """The first start, or another account."""
+        c, first = self.canvas, not (self.cfg.get("accounts") and self.cfg.get("gwent_path"))
+        c.text(LEFT, 26, "Setup" if first else "Account on " + server_name(self.cfg["server_ip"]),
+               size=14, anchor="w")
+        y = 66
+        if first:
+            c.text(LEFT, y + 15, "Game folder", ui.DIM, anchor="w")
+            path = ui.Field(c, COLUMN, y, RIGHT - 88 - COLUMN, self.cfg.get("gwent_path") or find_gwent() or "")
+            ui.Button(c, RIGHT - 80, y, 80, 30, "Browse", lambda: self.ask_folder(path.set))
+            c.text(COLUMN, y + 36, "The one with Gwent.exe, version 0.9.24.3. The game itself is not included.", ui.DIM, 12)
+            chosen = self.server_choice(y + 76)
+            y += 120
 
-        c.text(74, 134, "Your game", 12, ui.DIM)
-        path = ui.Field(c, 74, 154, 336, cfg.get("gwent_path") or find_gwent() or "", "Folder with Gwent.exe")
-        found = c.text(74, 195, "", 11.5)
+        c.text(LEFT, y + 10, "Account", ui.DIM, anchor="w")
+        known = {a["user_id"]: a for a in accounts(self.cfg)[:4] if first or a["user_id"] != self.cfg.get("user_id")}
+        options = [(user_id, a["username"]) for user_id, a in known.items()] + [("new", "New"), ("old", "I have one")]
+        kind = ui.Choice(c, COLUMN, y, options, selected or options[0][0], lambda value: draw_kind())
+        label = c.text(LEFT, y + 47, "", ui.DIM, anchor="w")
+        field = ui.Field(c, COLUMN, y + 32, 240, "", lambda: go())
+        everything = ui.Check(c, COLUMN, y + 74, "Start with all cards, ready-made decks and plenty of ore", True)
+        note = c.text(COLUMN, y + 68, "It is in the settings of your other launcher. Older ones show a user ID instead.", ui.DIM, 12)
 
-        def check_path():
-            good = validate_gwent_install(path.get())
-            c.itemconfig(found, text="Found" if good else "Choose the folder of your Gwent 0.9.24.3. The launcher doesn't download it.",
-                         fill=ui.GREEN if good else ui.DIM)
-
-        def browse():
-            folder = filedialog.askdirectory(title="Folder with Gwent.exe")
-            if folder:
-                path.set(os.path.normpath(folder))
-                check_path()
-        ui.Button(c, 420, 154, 94, 36, "Browse", browse, size=13)
-        check_path()
-
-        c.text(74, 222, "Server", 12, ui.DIM)
-        chosen = self.server_choice(74, 242, 440, lambda: go())
-
-        kind = ui.Choice(c, 74, 344, 440, [(True, "New account"), (False, "I have an account")], True, lambda v: draw_account(v))
-        c.text(74, 388, "Player name", 12, ui.DIM)
-        name = ui.Field(c, 74, 407, 440, "", "", lambda: go())
-        id_label = c.text(74, 451, "User ID (in the settings of your other launcher)", 12, ui.DIM)
-        user_id = ui.Field(c, 74, 470, 440, "", "", lambda: go())
-        everything = ui.Toggle(c, 74, 458, "Start with all cards, ready-made decks and plenty of ore. "
-                                           "Without it you begin from scratch.", True, width=380)
-
-        def draw_account(new):
-            user_id.show(not new)
-            c.itemconfig(id_label, state="hidden" if new else "normal")
-            everything.show(new)
-        draw_account(True)
-
-        status = c.text(74, 516, "", 12.5, width=440)
-        bar = ui.Progress(c, 74, 566, 440)
+        def draw_kind():
+            c.itemconfig(label, text={"new": "Name", "old": "Sign-in code"}.get(kind.value, ""))
+            field.show(kind.value in ("new", "old"))
+            everything.show(kind.value == "new")
+            c.itemconfig(note, state="normal" if kind.value == "old" else "hidden")
+        draw_kind()
 
         def go():
             if self.busy:
                 return
-            if not validate_gwent_install(path.get()):
+            gwent = path.get() if first else self.cfg["gwent_path"]
+            server = chosen() if first else self.cfg["server_ip"]
+            if not validate_gwent_install(gwent):
                 return self.say("Choose the folder of your own Gwent 0.9.24.3, the one with Gwent.exe.", ui.RED)
-            if not chosen():
+            if not server:
                 return self.say("Enter the address of the server.", ui.RED)
-            if not name.get():
-                return self.say("Enter a player name.", ui.RED)
-            if not kind.value and not user_id.get().isdigit():
-                return self.say("Enter your user ID. It is a number.", ui.RED)
-            self.sign_in(path.get(), chosen(), name.get(), None if kind.value else user_id.get(), everything.value)
-        button = ui.Button(c, 74, 582, 440 if not cfg.get("accounts") else 330, 46, "Install and play", go, "gold", 16)
-        if cfg.get("accounts"):
-            ui.Button(c, 414, 582, 100, 46, "Back", self.back_from_setup)
-
-        def draw_status():
-            c.itemconfig(status, text=self.status[0], fill=self.status[1])
-            bar.set(self.progress)
-            button.enable(self.busy is None)
-        self.draw_status = draw_status
-        (name if path.get() else path).entry.focus_set()
+            if kind.value in ("new", "old") and not field.get():
+                return self.say("Enter a name." if kind.value == "new" else "Enter your sign-in code.", ui.RED)
+            name = secret = field.get()
+            if kind.value == "new":
+                return self.sign_in(gwent, server, lambda: register_user(server, name, everything.value))
+            if kind.value in known:
+                secret = known[kind.value].get("code", kind.value)
+            self.sign_in(gwent, server, lambda: login_user(server, secret))
+        button = ui.Button(c, RIGHT - 130, BOTTOM + 15, 130, 42, "Install" if first else "Continue", go, main=True)
+        if not first:
+            ui.Link(c, RIGHT, 26, "Back", self.back_from_setup, anchor="e")
+        return lambda: button.enable(self.busy is None)
 
     def page_host(self):
-        c, data = self.canvas, server_data(self.cfg)
-        c.text(232, 34, "Host a server", 29, title=True)
-        c.text(233, 78, "Play with friends on your own PC. The server runs as long as this window is open.", 13, ui.DIM)
-        running = self.server.running
-        c.panel(232, 118, 500, 280)
-        c.image(261, 154, c.icon("dot", 13, ui.GREEN if running else ui.DIM), anchor="center")
-        c.text(278, 141, "Your server is running" if running else "Your server is off", 18, bold=True)
-        button = ui.Button(c, 548, 135, 160, 40, "Stop" if running else "Start", self.stop_server if running else self.start_server,
-                           "red" if running else "gold", 15)
-        status = c.text(252, 196, "", 12.5, anchor="w", width=460)
-        c.text(252, 222, "Address for friends in your home network", 12, ui.DIM)
-        address = host.network_address()
-        shown = c.text(252, 239, address, 23, ui.GOLD, title=True)
-        ui.Link(c, c.bbox(shown)[2] / c.scale_by + 12, 248, "Copy", lambda: self.copy(address, "Address copied."))
-        c.text(252, 276, "They choose \"Other\" as their server and enter it. For friends elsewhere, forward the TCP ports "
-                         "7777, 8445, 8447 and 8448 in your router to this PC and give them your public address.", 12.5, width=460)
-        firewall = ui.Button(c, 252, 344, 180, 36, "Let friends connect", self.open_firewall, size=13)
-        firewall.show(False)
-        note = c.text(252, 361, "", 12.5, ui.DIM, anchor="w", width=280)
+        c, data, running = self.canvas, server_data(self.cfg), self.server.running
+        c.text(LEFT, 60, "Your server is running." if running else "Your server is off.", size=15)
+        c.text(LEFT, 84, "Friends can join while the launcher is running.", ui.DIM)
+        button = ui.Button(c, RIGHT - 90, 62, 90, 32, "Stop" if running else "Start", self.stop_server if running else self.start_server)
 
-        draw_list = self.player_list(752, 118, 276, 280)
-        c.panel(232, 418, 796, 134)
-        c.text(252, 432, "Rules on your server", 15, ui.GOLD, bold=True)
+        address = host.network_address()
+        c.text(LEFT, 128, "Address", ui.DIM)
+        shown = c.text(COLUMN, 128, address)
+        ui.Link(c, c.right_of(shown) + 12, 128, "Copy", lambda: self.copy(address, "Address copied."))
+        c.text(COLUMN, 150, "Friends in your home network enter it under Settings, Server, Other. For friends elsewhere, forward "
+                            "the TCP ports 7777, 8445, 8447 and 8448 in your router to this PC and give them your public address.",
+               ui.DIM, 12, width=RIGHT - COLUMN)
+        c.text(LEFT, 210, "Firewall", ui.DIM)
+        note = c.text(COLUMN, 210, "")
+        firewall = ui.Link(c, COLUMN, 210, "", self.open_firewall)
+
         settings = host.load_settings(data)
-        ui.Toggle(c, 252, 462, "Ranked matches against the AI count for the rank", settings.get("ranked_ai", True),
-                  lambda v: host.save_setting(data, "ranked_ai", v))
-        c.text(252, 511, "Midwinter Hunt", 13)
-        ui.Choice(c, 372, 504, 330, [("season", "In winter"), ("always", "All year"), ("off", "Never")],
+        c.text(LEFT, 258, "AI matches", ui.DIM, anchor="w")
+        ui.Check(c, COLUMN, 248, "count for the rank", settings.get("ranked_ai", True), lambda v: host.save_setting(data, "ranked_ai", v))
+        c.text(LEFT, 290, "Midwinter Hunt", ui.DIM, anchor="w")
+        ui.Choice(c, COLUMN, 280, [("season", "In winter"), ("always", "All year"), ("off", "Never")],
                   settings.get("holiday", "season"), lambda v: host.save_setting(data, "holiday", v))
-        ui.Link(c, 233, 568, "Open the server's folder", lambda: (os.makedirs(data, exist_ok=True), os.startfile(data)))
+        folder = ui.Link(c, LEFT, 330, "Open server folder", lambda: (os.makedirs(data, exist_ok=True), os.startfile(data)))
         if running and self.cfg.get("server_ip") != THIS_PC:
-            ui.Link(c, 420, 568, "Play on this server", lambda: self.switch_server(THIS_PC))
+            ui.Link(c, folder.right + 22, 330, "Play on this server", lambda: self.switch_server(THIS_PC))
 
         def draw_firewall(is_open, _error):
             if firewall in c.controls:      # still on this page
-                firewall.show(not is_open)
-                c.itemconfig(note, text="Windows Firewall lets friends in." if is_open else "Windows Firewall may still block them.")
-                c.coords(note, c.px(252 if is_open else 446), c.px(361))
+                c.itemconfig(note, text={True: "Friends can connect.", False: "Windows may still block friends.",
+                                         None: "If Linux blocks friends, open the ports above."}[is_open])
+                if is_open is False:
+                    c.coords(firewall.label, c.px(c.right_of(note) + 12), c.px(210))
+                    firewall.set_text("Let them in")
         self.in_background(host.firewall_open, draw_firewall)
-
-        def draw_status():
-            c.itemconfig(status, text=self.status[0], fill=self.status[1])
-            button.enable(self.busy in (None, "game"))
-        self.draw_status = draw_status
-
-        def draw_online():      # of this PC's server, which may not be the one in use
-            draw_list()
-        self.draw_online = draw_online
-        self.players = None if running else "Players on your server will be listed here."
-        self.refresh_online(again=False)
+        return lambda: button.enable(self.busy in (None, "game"))
 
     def page_settings(self):
         c, cfg = self.canvas, self.cfg
-        c.text(232, 34, "Settings", 29, title=True)
+        c.text(LEFT, 75, "Name", ui.DIM, anchor="w")
+        name = ui.Field(c, COLUMN, 60, 200, cfg["username"], lambda: self.rename(name.get()))
+        ui.Button(c, COLUMN + 208, 60, 80, 30, "Change", lambda: self.rename(name.get()))
+        self.server_choice(106, self.switch_server)
+        c.text(LEFT, 152, "Game folder", ui.DIM, anchor="w")
+        c.text(COLUMN, 152, shorten(cfg.get("gwent_path", "")), anchor="w")
+        other = ui.Link(c, COLUMN, 166, "Change", lambda: self.ask_folder(self.change_folder))
+        repair = ui.Link(c, other.right + 16, 166, "Check and repair", self.repair)
 
-        c.panel(232, 96, 388, 262)
-        c.text(252, 110, "Your account", 15, ui.GOLD, bold=True)
-        c.text(252, 142, "Player name", 12, ui.DIM)
-        name = ui.Field(c, 252, 162, 236, cfg["username"], "Player name", lambda: self.rename(name.get()))
-        ui.Button(c, 498, 162, 102, 36, "Change", lambda: self.rename(name.get()), size=13)
-        c.text(252, 210, "User ID", 12, ui.DIM)
-        c.text(252, 227, str(cfg["user_id"]), 15)
-        ui.Link(c, 440, 228, "Copy", lambda: self.copy(cfg["user_id"], "User ID copied."))
-        c.text(252, 252, "It works like a password. You need it to sign in on another PC.", 11.5, ui.DIM, width=350)
-        visible = ui.Toggle(c, 252, 284, "Show others when I'm online", True, self.change_visibility)
-        ui.Link(c, 252, 324, "Sign out", self.sign_out)
+        visible = ui.Check(c, LEFT, 204, "Show others when I'm online", True, self.change_visibility)
+        for i, (key, default, text) in enumerate((
+                ("tell_searching", True, "Tell me when someone is looking for a match"),
+                ("background", False, "Keep running in the background when I close this window"),
+                ("auto_update", True, "Install updates automatically (recommended)"))):
+            ui.Check(c, LEFT, 230 + 26 * i, text, cfg.get(key, default), lambda v, k=key: self.change_setting(k, v))
 
-        c.panel(640, 96, 388, 262)
-        c.text(660, 110, "Server", 15, ui.GOLD, bold=True)
-        def use():
-            if chosen():
-                self.switch_server(chosen())
-        chosen = self.server_choice(660, 142, 348, use)
-        ui.Button(c, 660, 236, 348, 40, "Use this server", use, size=13)
-        c.text(660, 290, "Every server has its own accounts. The launcher remembers yours.", 11.5, ui.DIM, width=348)
+        x = LEFT
+        for text, command in (("Copy sign-in code", self.copy_code), ("Use another account", lambda: self.show("setup")),
+                              ("Copy report", self.copy_report), ("Version " + VERSION, lambda: webbrowser.open(updater.RELEASES))):
+            x = ui.Link(c, x, 332, text, command).right + 22
 
-        c.panel(232, 378, 796, 156)
-        c.text(252, 392, "Your game", 15, ui.GOLD, bold=True)
-        c.text(252, 424, cfg.get("gwent_path", ""), 13, width=560)
-        ui.Button(c, 252, 474, 150, 38, "Other folder", self.choose_folder, size=13)
-        repair = ui.Button(c, 412, 474, 150, 38, "Check and repair", self.repair, size=13)
-        status = c.text(582, 493, "", 12.5, anchor="w", width=426)
-
-        c.text(233, 556, "Launcher " + VERSION, 12, ui.DIM)
-        ui.Link(c, 340, 555, "Project page", lambda: webbrowser.open(PROJECT))
-        ui.Link(c, 440, 555, "All versions", lambda: webbrowser.open(updater.RELEASES))
-
-        def draw_status():
-            c.itemconfig(status, text=self.status[0], fill=self.status[1])
-            repair.enable(self.busy is None)
-        self.draw_status = draw_status
         # The game's settings have the same switch, so ask the server.
         self.in_background(lambda: ask_server(cfg["server_ip"], "/online/visibility", self.me())["visible"],
-                           lambda v, error: error or self.page == "settings" and visible in c.controls and visible.set(v))
+                           lambda v, error: error or visible in c.controls and visible.set(v))
+        return lambda: repair.enable(self.busy is None)
 
     # ---- account and server
     def me(self, **more):
-        return {"username": self.cfg["username"], "id": self.cfg["user_id"], **more}
+        return {"username": self.cfg["username"], "id": self.cfg["user_id"], "code": self.cfg.get("code"), **more}
 
-    def sign_in(self, gwent, server, name, user_id, everything):
+    def sign_in(self, gwent, server, get_account):
         def work():
             self.prepare_game(gwent)
             if server == THIS_PC:
                 self.start_own_server(gwent)
             self.say_from_thread("Contacting the server...")
-            return login_user(server, name, user_id) if user_id else register_user(server, name, everything)
+            return get_account()
 
         def done(account, error):
             if error:
-                return self.say(error, ui.RED, busy=None)
+                return self.fail(error, busy=None)
             self.cfg.update(gwent_path=gwent, server_ip=server)
-            remember_account(self.cfg, *account)
+            use_account(self.cfg, account)
             save_config(self.cfg)
-            self.players = None
+            self.online = None
             self.say("", busy=None)
             self.show("play")
             self.refresh_online(again=False)
@@ -594,65 +551,105 @@ class Launcher(tk.Tk):
         known = use_server(self.cfg, server)
         if known:
             save_config(self.cfg)
-        self.players = None
+        self.online = None
         self.say("" if known else "You have no account on this server yet.")
         self.show("play" if known else "setup")
         self.refresh_online(again=False)
 
     def back_from_setup(self):
         self.cfg = load_config()
-        if "user_id" not in self.cfg:       # signed out
-            use_server(self.cfg, next(iter(self.cfg["accounts"])))
         self.say("")
         self.show("play")
-
-    def sign_out(self):
-        """Forget the account. Keeps the game folder."""
-        self.cfg.get("accounts", {}).pop(self.cfg["server_ip"], None)
-        for key in ("user_id", "username"):
-            self.cfg.pop(key, None)
-        save_config(self.cfg)
-        if os.path.exists(LOGIN_FILE):
-            os.remove(LOGIN_FILE)
-        self.say("")
-        self.show("setup")
 
     def rename(self, name):
         if not name or name == self.cfg["username"]:
             return
 
         def done(answer, error):
-            if not error:
-                remember_account(self.cfg, self.cfg["user_id"], answer["username"])
-                save_config(self.cfg)
-                self.show("settings")
-            self.say(error or "Your name is now %s." % answer["username"], ui.RED if error else ui.GREEN)
+            if error:
+                return self.fail(error)
+            use_account(self.cfg, dict(accounts(self.cfg)[0], username=answer["username"]))
+            save_config(self.cfg)
+            self.show("settings")
+            self.say("Your name is now %s." % answer["username"])
         self.in_background(lambda: ask_server(self.cfg["server_ip"], "/change_username",
-                                              {"user_id": self.cfg["user_id"], "new_username": name}), done)
+                                              {"user_id": self.cfg["user_id"], "code": self.cfg.get("code"), "new_username": name}), done)
 
     def change_visibility(self, visible):
         self.in_background(lambda: ask_server(self.cfg["server_ip"], "/online/visibility", self.me(visible=visible)),
-                           lambda _answer, error: error and self.say(error, ui.RED))
+                           lambda _answer, error: error and self.fail(error))
+
+    def change_setting(self, key, value):
+        self.cfg[key] = value
+        save_config(self.cfg)
+        if key == "auto_update":
+            self.install_update()
 
     def copy(self, text, message):
         self.clipboard_clear()
         self.clipboard_append(str(text))
-        self.say(message, ui.GREEN)
+        self.say(message)
 
+    def copy_code(self):
+        """An account from an older launcher gets its code when it signs in here for the first time."""
+        def done(account, error):
+            if error:
+                return self.fail(error)
+            use_account(self.cfg, account)
+            save_config(self.cfg)
+            self.copy(account.get("code", account["user_id"]), "Copied. You only need it to sign in on another PC. Keep it to yourself.")
+        self.in_background(self.sign_in_again, done)
+
+    def sign_in_again(self):
+        """Runs in a thread."""
+        return login_user(self.cfg["server_ip"], self.cfg.get("code", self.cfg["user_id"]))
+
+    def copy_report(self):
+        cfg = dict(self.cfg)
+
+        def work():
+            try:
+                ask_server(cfg["server_ip"], "/online")
+                state = "answers"
+            except (ServerError, KeyError) as e:
+                state = "doesn't answer: %r" % e
+            return report.make(cfg, VERSION, LOG_FILE, os.path.join(server_data(cfg), "server.log"), state)
+        self.in_background(work, lambda text, error: self.copy(text or error, "Report copied. Paste it into a message to whoever helps you."))
+
+    # ---- who is online
     def refresh_online(self, again=True):
-        """Ask who is online: on this PC's server on the page "Host", otherwise on the one in use."""
-        page = self.page
-        server = THIS_PC if page == "host" else self.cfg.get("server_ip")
+        """Ask the server in use who is online, for the list and to tell the player about matches."""
+        hidden = self.state() != "normal"
         if again:
-            self.after(ONLINE_REFRESH * 1000, self.refresh_online)
-        if page not in ("play", "host") or page == "host" and not self.server.running or self.state() == "iconic":
+            self.after((IN_BACKGROUND if hidden else ONLINE_REFRESH) * 1000, self.refresh_online)
+        if "user_id" not in self.cfg or hidden and (self.busy == "game" or not self.cfg.get("tell_searching", True)):
             return
+        server = self.cfg["server_ip"]
 
         def done(answer, error):
-            if self.page == page:
-                self.players = error or answer["players"]
+            if self.cfg.get("server_ip") == server:
+                self.online = error or answer
                 self.draw_online()
+                if answer:
+                    self.tell_searching(answer.get("searching", []))
         self.in_background(lambda: ask_server(server, "/online"), done)
+
+    def tell_searching(self, searching):
+        now, news = time.monotonic(), []
+        for player in searching:
+            who = player["name"], player["type"]
+            if now - self.announced.get(who, -QUIET) >= QUIET and player["name"] != self.cfg.get("username"):
+                news.append("%s is looking for a match (%s)." % (player["name"] or "Someone", MODES.get(player["type"], player["type"])))
+            self.announced[who] = now
+        if news and self.cfg.get("tell_searching", True) and self.busy != "game" and self.focus_displayof() is None:
+            self.tray.tell("\n".join(news))
+            if self.state() != "withdrawn":
+                self.after(30_000, self.hide_icon)
+
+    def hide_icon(self):
+        """It is only needed for a message, or to get the window back."""
+        if self.state() != "withdrawn":
+            self.tray.hide()
 
     # ---- the game
     def prepare_game(self, gwent):
@@ -670,7 +667,7 @@ class Launcher(tk.Tk):
     def play(self):
         gwent = self.cfg.get("gwent_path", "")
         if not validate_gwent_install(gwent):
-            return self.say("Gwent.exe was not found. Choose its folder in the settings.", ui.RED)
+            return self.fail("Gwent.exe was not found. Choose its folder in the settings.")
 
         def work():
             self.prepare_game(gwent)
@@ -678,36 +675,46 @@ class Launcher(tk.Tk):
                 self.start_own_server(gwent)
             self.say_from_thread("Contacting the server...")
             try:
-                login_user(self.cfg["server_ip"], self.cfg["username"], self.cfg["user_id"])
+                use_account(self.cfg, self.sign_in_again())
             except ServerError as e:
                 if e.refused:
-                    raise ServerError(f"{e}. Sign out in the settings to use another account.") from None
+                    return str(e)
                 raise
+            save_config(self.cfg)
             write_login(self.cfg)
             game = start_game(gwent)
             self.say_from_thread("Gwent is running.")
             self.in_window(self.iconify)
-            game.wait()
+            log("Gwent ended with code %d" % game.wait())
 
-        def done(_result, error):
-            self.deiconify()
-            self.say(error or "", ui.RED if error else ui.DIM, busy=None)
+        def done(refused, error):
+            self.come_forward()
+            if refused:     # the player may have the right code
+                self.show("setup", "old")
+            if refused or error:
+                return self.fail(refused or error, busy=None)
+            self.say("", busy=None)
             self.install_update()
         self.begin("game", "Getting ready...")
         self.in_background(work, done)
 
-    def choose_folder(self):
-        folder = filedialog.askdirectory(title="Folder with Gwent.exe")
-        if folder and validate_gwent_install(folder):
-            self.cfg["gwent_path"] = os.path.normpath(folder)
-            save_config(self.cfg)
-            self.show("settings")
-        elif folder:
-            self.say("There is no Gwent.exe in this folder.", ui.RED)
+    def ask_folder(self, chosen):
+        # On Linux it would start at the root of all files. Newer versions of Wine rename HOME.
+        home = game_setup.in_wine() and (os.environ.get("WINE_HOST_HOME") or os.environ.get("HOME"))
+        folder = filedialog.askdirectory(title="Folder with Gwent.exe", initialdir="Z:" + home if home else None)
+        if folder:
+            chosen(os.path.normpath(folder))
+
+    def change_folder(self, folder):
+        if not validate_gwent_install(folder):
+            return self.say("There is no Gwent.exe in this folder.", ui.RED)
+        self.cfg["gwent_path"] = folder
+        save_config(self.cfg)
+        self.show("settings")
 
     def repair(self):
         def done(_result, error):
-            self.say(error or "Everything is in place.", ui.RED if error else ui.GREEN, busy=None)
+            self.fail(error, busy=None) if error else self.say("Everything is in place.", busy=None)
         self.begin("setup", "Checking...")
         self.in_background(lambda: self.prepare_game(self.cfg["gwent_path"]), done)
 
@@ -723,7 +730,7 @@ class Launcher(tk.Tk):
         before, self.busy = self.busy, "setup"
 
         def done(_result, error):
-            self.say(error or "", ui.RED if error else ui.DIM, busy=before)
+            self.fail(error, busy=before) if error else self.say("", busy=before)
             if self.page == "host":
                 self.show("host")
         self.say("Starting your server...")
@@ -738,15 +745,18 @@ class Launcher(tk.Tk):
         part = self.server.ended()
         if part:
             self.server.stop()
-            self.say(f"Your server stopped by itself ({part}). The reason is in {self.server.log}", ui.RED)
+            self.fail(f"Your server stopped by itself ({part}).")
             if self.page == "host":
                 self.show("host")
         elif self.server.running:
             self.after(2000, self.watch_server)
 
+    def may_stop_server(self):
+        return not self.server.running or messagebox.askokcancel(TITLE, "This stops your server.", parent=self)
+
     def open_firewall(self):
         def done(_result, error):
-            self.say(error or "", ui.RED)
+            self.fail(error) if error else self.say("")
             if self.page == "host":
                 self.show("host")
         self.in_background(lambda: game_setup.run_as_admin("--firewall"), done)
@@ -763,34 +773,52 @@ class Launcher(tk.Tk):
 
         def done(update, _error):
             self.newer = update
+            self.draw_status()
             self.install_update()
         self.in_background(work, done)
 
-    def install_update(self):
-        """As soon as nothing would be interrupted by it."""
-        if not self.newer or self.newer["version"] == self.failed or self.busy or self.server.running:
+    def newer_version(self):
+        return ".".join(map(str, self.newer["version"]))
+
+    def install_update(self, asked=False):
+        """When the player asks for it. Otherwise only if they didn't turn that off, and as soon as
+        nothing would be interrupted by it."""
+        if not self.newer or self.busy:
             return
-        version = ".".join(map(str, self.newer["version"]))
+        if asked and not self.may_stop_server():
+            return
+        if not asked and (self.server.running or self.newer["version"] == self.failed or not self.cfg.get("auto_update", True)):
+            return
         if not game_setup.is_writable(os.path.dirname(sys.executable)):
-            self.say(f"Version {version} is out, but this folder is protected. Get it from the project page (Settings), "
-                     "or move the launcher to another folder.", ui.GOLD)
-            return
+            return self.say(f"Version {self.newer_version()} is out, but this folder is protected. Move the launcher to another "
+                            "folder, or download it again.", ui.RED)
 
         def done(_result, error):
             if not error:
-                return self.destroy()       # the new version is running
-            self.failed = self.newer["version"]     # not again before the next start
-            self.say(error, ui.RED, busy=None)
-        self.begin("update", f"Installing version {version} of the launcher...")
-        self.in_background(lambda: updater.install(self.newer, sys.executable, self.show_download), done)
+                return self.quit_launcher(sure=True)    # the new version is running
+            self.failed = self.newer["version"]         # not again by itself before the next start
+            self.fail(error, busy=None)
+        hidden = self.state() != "normal"
+        self.begin("update", f"Installing version {self.newer_version()} of the launcher...")
+        self.in_background(lambda: updater.install(self.newer, sys.executable, self.show_download, hidden), done)
+
+    # ---- the window comes and goes
+    def come_forward(self):
+        self.deiconify()
+        self.lift()
+        self.focus_force()
+        self.tray.hide()
 
     def close(self):
-        if self.server.running:
-            from tkinter import messagebox
-            if not messagebox.askokcancel("Gwent Open Beta", "Your server stops when you close the launcher.", parent=self):
-                return
+        if self.cfg.get("background") and self.tray.show():
+            return self.withdraw()
+        self.quit_launcher()
+
+    def quit_launcher(self, sure=False):
+        if sure or self.may_stop_server():
             self.server.stop()
-        self.destroy()
+            self.tray.close()
+            self.destroy()
 
 
 def main():
@@ -801,10 +829,12 @@ def main():
         game_setup.report_to(args[2], game_setup.set_up, args[1])
     elif args[:1] == ["--firewall"]:
         game_setup.report_to(args[1], host.open_firewall)
-    else:
+    elif "--updated" in args or not tray.bring_forward(CONFIG_FILE):     # the version before may still be closing
         ui.sharp_on_scaled_screens()
-        app = Launcher()
+        log("Launcher %s started %s" % (VERSION, " ".join(args)))
+        app = Launcher(hidden="--hidden" in args)
         if "--updated" in args:
+            app.say("Updated to version %s." % VERSION)
             app.after(500, updater.confirm_started)
         app.mainloop()
 

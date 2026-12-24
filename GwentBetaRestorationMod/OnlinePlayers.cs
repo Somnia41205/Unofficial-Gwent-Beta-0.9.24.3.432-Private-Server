@@ -204,7 +204,7 @@ namespace GwentBetaRestorationMod.Network
             bool visible = node.GetValueAsBool();
             if (visible == _visible) return;
             _visible = visible;
-            string body = JsonConvert.SerializeObject(new { username = DirectConnect.UserName, id = DirectConnect.UserId, visible });
+            string body = JsonConvert.SerializeObject(new { username = DirectConnect.UserName, id = DirectConnect.UserId, code = DirectConnect.Code, visible });
             ThreadPool.QueueUserWorkItem(delegate (object state)
             {
                 try

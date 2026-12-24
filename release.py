@@ -4,7 +4,7 @@ Makes a release of the launcher:
     python release.py              tests, builds and signs it; the result is in dist/release
     python release.py --new-keys   once, before the first release
 
-The version is VERSION in launcher.py, the text for the players is whats_new.txt.
+The version is VERSION in launcher.py, the text for the release on GitHub is whats_new.txt.
 
 An installed launcher accepts an update only if it is signed with one of the two private keys that
 --new-keys makes in the folder "Gwent release keys" in your user folder. Their public halves are in
@@ -103,10 +103,11 @@ def main():
     program = build(folder)
     with open(os.path.join(folder, updater.MANIFEST), "w", encoding="utf-8") as f:
         f.write(manifest(launcher.VERSION, program, f"{updater.RELEASES}/download/v{launcher.VERSION}/{updater.PROGRAM}", key))
-    # The server has a copy, see updater.find_update().
+    # The server needs a copy, see updater.find_update() and release_is_out() in server.py.
     shutil.copy(os.path.join(folder, updater.MANIFEST), os.path.join(HERE, "deploy", "static"))
     print(f"\nReady in {folder}. On GitHub: draft a new release with the tag v{launcher.VERSION}, add both files,\n"
-          "paste whats_new.txt, publish. Launchers install it the next time they are started.")
+          "paste whats_new.txt, publish. Launchers install it the next time they are started.\n"
+          "Then copy deploy/static/update.json to the server, see \"After a release\" in docs/SERVER_SETUP.md.")
 
 
 if __name__ == "__main__":

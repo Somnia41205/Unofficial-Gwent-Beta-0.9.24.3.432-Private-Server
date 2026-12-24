@@ -7,7 +7,9 @@ server or its database.
 """
 import asyncio
 import base64
+import contextlib
 import http.client
+import io
 import json
 import os
 import sqlite3
@@ -19,6 +21,7 @@ import time
 import unittest
 import unittest.mock
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
@@ -329,6 +332,55 @@ class Queues(Base):
         self.assertEqual(me["lobby_id"], self.poll(closest)["lobby_id"])
         self.assertIsNone(server._mm_tickets[far]["lobby_id"])
         self.assertIsNone(server._mm_tickets[close]["lobby_id"])
+
+    def both_modes(self, waited=(16, 16)):
+        """A casual and a ranked player who have searched for so many seconds."""
+        casual, ranked = self.search(self.uid)["id"], self.search(self.uid + 1, "ranked")["id"]
+        for ticket, seconds in zip((casual, ranked), waited):
+            server._mm_tickets[ticket]["created"] -= seconds
+        return casual, ranked
+
+    def test_casual_and_ranked_players_meet_when_nobody_else_is_there(self):
+        for waited, found in (((14, 60), False), ((60, 14), False), ((16, 16), True)):
+            server._mm_tickets.clear()
+            casual, ranked = self.both_modes(waited)
+            self.assertEqual(self.poll(casual)["lobby_id"] is not None, found, waited)
+        self.assertEqual(self.poll(casual)["lobby_id"], self.poll(ranked)["lobby_id"])
+        # each of them plays in the mode they chose; without points this season an opponent counts as equal
+        self.assertEqual([(server._pairings[u]["type"], server._pairings[u]["points"]) for u in (self.uid, self.uid + 1)],
+                         [("quick", None), ("ranked", None)])
+
+    def test_the_own_mode_comes_first(self):
+        casual, ranked = self.both_modes()
+        other = self.search(self.uid + 2)["id"]
+        self.assertEqual(self.poll(casual)["lobby_id"], self.poll(other)["lobby_id"])
+        self.assertIsNone(self.poll(ranked)["lobby_id"])
+
+    def test_own_mode_only(self):
+        ask = lambda uid, more="": call(f"{PUBLIC}/internal/game_invitations/pending/{uid}{more}")[0]
+        for uid in (self.uid, self.uid + 1):
+            self.assertEqual(ask(uid, "?own_mode_only=1"), 200)
+            casual, ranked = self.both_modes()
+            self.assertIsNone(self.poll(casual)["lobby_id"])
+            ask(uid)        # changed their mind
+            self.assertIsNotNone(self.poll(casual)["lobby_id"])
+            server._mm_tickets.clear()
+
+    def test_the_arena_stays_apart(self):
+        for ticket in (self.search(self.uid, "arena"), self.search(self.uid + 1)):
+            server._mm_tickets[ticket["id"]]["created"] -= 99
+        self.assertIsNone(self.poll(ticket["id"])["lobby_id"])
+
+    def test_who_is_searching(self):
+        poll = lambda uid: json.loads(call(f"{PUBLIC}/internal/game_invitations/pending/{uid}")[1].get("searching", "[]"))
+        self.assertEqual(poll(self.uid), [])
+        self.search(self.uid)
+        self.assertEqual(poll(self.uid), [])        # not about yourself
+        self.assertEqual(poll(self.uid + 1), [{"name": f"p{self.uid}", "type": "quick"}])
+        self.assertEqual(call(DIRECT + "/online")[1]["searching"], [{"name": f"p{self.uid}", "type": "quick"}])
+        self.set(hide_online=True)
+        server._public_info.clear()
+        self.assertEqual(poll(self.uid + 1), [{"name": "", "type": "quick"}])
 
     def test_nobody_meets_themselves(self):
         self.search(self.uid)
@@ -1149,6 +1201,88 @@ class Direct(Base):
         call(f"{DIRECT}/host/seawolf-shop.gog.com/users/{self.uid}/transactions",
              {"products": [{"product_id": KEG, "count": 1}]})
         self.assertEqual(self.data()["inventory"], {"1": 1})
+
+
+class SignIn(Base):
+    """Sign-in codes. "home" and "elsewhere" are two addresses."""
+
+    def ask(self, address, url, body=None):
+        c = http.client.HTTPConnection(url[7:].split("/")[0], timeout=20)
+        c.request("GET" if body is None else "POST", "/" + url[7:].partition("/")[2], None if body is None else json.dumps(body),
+                  {"X-Real-IP": address})
+        r = c.getresponse()
+        return r.status, json.loads(r.read() or "null")
+
+    def login(self, address, base=DIRECT, **who):
+        return self.ask(address, base + "/login", who)
+
+    def moved(self):
+        """The code of an account that has been used with a new launcher at home."""
+        return self.login("home", username=f"p{self.uid}", id=self.uid)[1]["code"]
+
+    def test_new_accounts_get_one(self):
+        code, account = self.ask("home", DIRECT + "/register", {"username": f"new{self.uid}"})
+        self.assertEqual((code, len(account["code"])), (201, 16))
+        self.assertEqual(self.login("elsewhere", code=account["code"])[1]["username"], f"new{self.uid}")
+        old = self.ask("home", GAME + "/register", {"username": f"old{self.uid}"})[1]
+        self.assertNotIn("code", old)
+        self.assertIsNone(db.get_sign_in(old["id"])["code"])
+
+    def test_an_older_account_gets_one_by_itself(self):
+        code = self.moved()
+        self.assertEqual(self.moved(), code)                    # and keeps it
+        as_typed = "-".join((code[:4], code[4:8], code[8:12], code[12:])).lower()
+        status, account = self.login("elsewhere", code=as_typed)
+        self.assertEqual((status, account["id"], account["code"]), (200, self.uid, code))
+        self.assertEqual(self.login("elsewhere", code="ABCD-ABCD-ABCD-ABCD")[0], 404)
+
+    def test_afterwards_the_user_id_only_works_at_home(self):
+        self.assertEqual(self.login("elsewhere", GAME, username=f"p{self.uid}", id=self.uid)[0], 200)
+        self.moved()
+        for base, hint in ((GAME, "github.com"), (DIRECT, "sign-in code")):
+            self.assertEqual(self.login("home", base, username=f"p{self.uid}", id=self.uid)[0], 200)
+            status, answer = self.login("elsewhere", base, username=f"p{self.uid}", id=self.uid)
+            self.assertEqual(status, 404)
+            self.assertIn(hint, answer["error"])
+        rename = {"user_id": self.uid, "new_username": f"stolen{self.uid}"}
+        self.assertEqual(self.ask("elsewhere", GAME + "/change_username", rename)[0], 404)
+        self.assertEqual(self.ask("home", GAME + "/change_username", dict(rename, new_username=f"mine{self.uid}"))[0], 200)
+        visible = {"username": f"mine{self.uid}", "id": self.uid}
+        self.assertEqual(self.ask("elsewhere", DIRECT + "/online/visibility", visible)[0], 404)
+        self.assertEqual(self.ask("elsewhere", DIRECT + "/online/visibility", dict(visible, code=self.moved_code()))[0], 200)
+
+    def moved_code(self):
+        return db.get_sign_in(self.uid)["code"]
+
+    def test_the_game_signs_in_with_it(self):
+        token = lambda address, base, **q: self.ask(address, base + "/token?" + urllib.parse.urlencode(q))
+        old = {"refresh_token": f"privateserver_{self.uid}", "grant_type": "refresh_token"}
+        self.assertEqual(token("elsewhere", GAME, **old)[0], 200)       # not moved yet
+        code = self.moved()
+        self.assertEqual([token(a, b, **old)[0] for a in ("home", "elsewhere") for b in (GAME, DIRECT)], [200, 200, 401, 401])
+        with_id = {"grant_type": "password", "username": f"p{self.uid}", "password": self.uid}
+        self.assertEqual([token(a, DIRECT, **with_id)[0] for a in ("home", "elsewhere")], [200, 401])
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            status, r = token("elsewhere", DIRECT, **dict(with_id, password=code))
+        self.assertEqual((status, r["user_id"]), (200, str(self.uid)))
+        self.assertNotIn(code, log.getvalue())
+        # the library renews it by itself, also after the address has changed
+        self.assertEqual(token("on the train", DIRECT, refresh_token=r["refresh_token"], grant_type="refresh_token")[0], 200)
+        self.assertEqual(token("on the train", DIRECT, refresh_token=r["refresh_token"] + "x", grant_type="refresh_token")[0], 401)
+
+    def test_old_launchers_hear_of_the_new_one_once(self):
+        start = lambda base, uid: call(f"{base}/token?grant_type=refresh_token&refresh_token=privateserver_{uid}")
+        heard = lambda uid: "github.com" in call(f"{PUBLIC}/internal/game_invitations/pending/{uid}")[1].get("sender_name", "")
+        start(GAME, self.uid)
+        self.assertFalse(heard(self.uid))       # it isn't published yet
+        with unittest.mock.patch.object(server, "release_is_out", lambda: True):
+            start(DIRECT, self.uid + 1)
+            self.assertFalse(heard(self.uid + 1))
+            for _ in range(3):
+                start(GAME, self.uid)
+            self.assertEqual([heard(self.uid), heard(self.uid)], [True, False])
+            start(GAME, self.uid)
+            self.assertFalse(heard(self.uid))
 
 
 class Cards(Base):

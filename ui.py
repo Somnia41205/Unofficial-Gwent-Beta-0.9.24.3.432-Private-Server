@@ -1,22 +1,25 @@
 """
-The look of the launcher: a few controls, all drawn on one canvas.
+The look of the launcher: a few plain controls on one canvas.
 
-tkinter's own controls can't lie on a picture, so these are pictures made with Pillow plus text of
-the canvas. Positions and sizes are for a screen without scaling; px() turns them into real pixels.
-Every control can be reached with Tab and used with Space or Enter.
+tkinter's own controls look dated and stay small on scaled screens, so these are drawn. Positions
+and sizes are for a screen without scaling; px() turns them into real pixels. Every control can be
+reached with Tab and used with Space or Enter.
 """
 
 import ctypes
 import os
+import sys
 import tkinter as tk
+from tkinter import font
 
 from PIL import Image, ImageDraw, ImageTk
 
-GOLD, TEXT, DIM = "#d9b46c", "#eee6d8", "#a89c8b"
-RED, GREEN = "#ec8468", "#93c47d"
-DARK = "#14100d"
-FIELD, LINE = "#1d1712", "#4b3d2b"
-TEXT_FONT, TITLE_FONT = "Segoe UI", "Palatino Linotype"
+import game_setup
+
+BACK, FIELD, LINE = "#1f1f1f", "#2a2a2a", "#454545"
+TEXT, DIM, RED = "#e8e8e8", "#9d9d9d", "#f28b7d"
+ACCENT, ACCENT_OVER = "#2c7a6c", "#348f7f"
+FONTS = ("Arial", "Liberation Sans", "DejaVu Sans", "Tahoma") if game_setup.in_wine() else ("Segoe UI",)     # Proton shows Times for it
 
 
 def sharp_on_scaled_screens():
@@ -30,29 +33,27 @@ def sharp_on_scaled_screens():
 def dark_title_bar(window):
     window.update_idletasks()
     hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
-    for attribute, value in ((20, 1), (35, 0x0d1014)):      # dark mode; the colour DARK, on Windows 11
+    for attribute, value in ((20, 1), (35, 0x1f1f1f)):      # dark mode; the colour BACK, on Windows 11
         try:
             ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(ctypes.c_int(value)), 4)
         except (AttributeError, OSError):
             pass
 
 
-def _rgb(color):
-    return tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+def resource(name):
+    return os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "art", name)
 
 
 class Canvas(tk.Canvas):
-    def __init__(self, root, width, height, picture):
+    def __init__(self, root, width, height):
         # As large as the screen scaling says, but never larger than the screen.
         self.scale_by = min(round(root.winfo_fpixels("1i") / 96, 2), (root.winfo_screenwidth() - 40) / width,
                             (root.winfo_screenheight() - 90) / height)
-        w, h = self.px(width), self.px(height)
-        super().__init__(root, width=w, height=h, highlightthickness=0, bd=0, bg=DARK)
-        picture = Image.open(picture).resize((w, h), Image.LANCZOS)
-        dim = Image.blend(picture, Image.new("RGB", (w, h), DARK), 0.55)
-        self.backgrounds = {False: ImageTk.PhotoImage(picture), True: ImageTk.PhotoImage(dim)}
-        self.background = self.create_image(0, 0, anchor="nw", image=self.backgrounds[False])
-        self.pictures = {}
+        super().__init__(root, width=self.px(width), height=self.px(height), highlightthickness=0, bd=0, bg=BACK)
+        there = font.families(root)
+        self.font = next((f for f in FONTS if f in there), "TkDefaultFont")
+        self.width = width
+        self.shapes = {}
         self.controls, self.current = [], None
         for key, step in (("<Tab>", 1), ("<Shift-Tab>", -1)):
             root.bind(key, lambda e, s=step: self._next(s))
@@ -62,84 +63,39 @@ class Canvas(tk.Canvas):
     def px(self, value):
         return round(value * self.scale_by)
 
-    # ---- pictures
-    def picture(self, key, make):
-        if key not in self.pictures:
-            self.pictures[key] = ImageTk.PhotoImage(make())
-        return self.pictures[key]
-
-    def shape(self, w, h, radius, fill, border=None, opacity=1.0, thick=1, shine=0.0):
-        """A rounded rectangle. fill may be two colours, from top to bottom."""
-        def make():
-            n = 4       # drawn larger and scaled down, for smooth edges
-            size = (self.px(w) * n, self.px(h) * n)
-            r = self.px(radius) * n
-            colors = fill if isinstance(fill, tuple) else (fill, fill)
-            top, bottom = map(_rgb, colors)
-            column = Image.new("RGB", (1, 64))
-            for y in range(64):
-                t = y / 63
-                light = shine * max(0, 1 - t * 2.2)
-                column.putpixel((0, y), tuple(min(255, round(a + (b - a) * t + 255 * light)) for a, b in zip(top, bottom)))
-            image = column.resize(size, Image.BILINEAR)
-            mask = Image.new("L", size, 0)
-            ImageDraw.Draw(mask).rounded_rectangle([0, 0, size[0] - 1, size[1] - 1], r, fill=round(255 * opacity))
-            if border:
-                line = max(n, round(thick * self.scale_by * n))
-                ImageDraw.Draw(image).rounded_rectangle([0, 0, size[0] - 1, size[1] - 1], r, outline=_rgb(border), width=line)
-                ImageDraw.Draw(mask).rounded_rectangle([0, 0, size[0] - 1, size[1] - 1], r, outline=255, width=line)
-            image.putalpha(mask)
-            return image.resize((size[0] // n, size[1] // n), Image.LANCZOS)
-        return self.picture(("shape", w, h, radius, fill, border, opacity, thick, shine), make)
-
-    def icon(self, name, size, color):
-        """Simple signs, drawn in a square of 24 x 24."""
-        def make():
-            n = self.px(size) * 4
-            u = n / 24
-            image = Image.new("RGBA", (n, n), _rgb(color) + (0,))
-            mask = Image.new("L", (n, n), 0)
-            d = ImageDraw.Draw(mask)
-            box = lambda *v: [x * u for x in v]
-            if name == "play":
-                d.polygon(box(6, 3, 20, 12, 6, 21), fill=255)
-            elif name == "host":
-                for y in (3, 13):
-                    d.rounded_rectangle(box(2.5, y, 21.5, y + 8), 2 * u, outline=255, width=round(1.9 * u))
-                    d.ellipse(box(5.5, y + 2.8, 7.9, y + 5.2), fill=255)
-                    d.line(box(11, y + 4, 18, y + 4), fill=255, width=round(1.7 * u))
-            elif name == "settings":
-                for y, x in ((5, 15), (12, 8), (19, 13)):
-                    d.line(box(3, y, 21, y), fill=255, width=round(1.9 * u))
-                    d.ellipse(box(x - 3.1, y - 3.1, x + 3.1, y + 3.1), fill=255)
-                    d.ellipse(box(x - 1.3, y - 1.3, x + 1.3, y + 1.3), fill=0)
-            elif name == "dot":
-                d.ellipse(box(2, 2, 22, 22), fill=255)
-            image.putalpha(mask)
-            return image.resize((n // 4, n // 4), Image.LANCZOS)
-        return self.picture(("icon", name, size, color), make)
-
-    def file(self, path, size):
-        return self.picture(("file", path, size), lambda: Image.open(path).resize((self.px(size),) * 2, Image.LANCZOS))
-
     # ---- things on the page
-    def image(self, x, y, picture, anchor="nw", tag=""):
-        return self.create_image(self.px(x), self.px(y), image=picture, anchor=anchor, tags=("page", tag))
+    def text(self, x, y, text, color=TEXT, size=13, bold=False, anchor="nw", width=None, tag=""):
+        return self.create_text(self.px(x), self.px(y), text=text, font=(self.font, -self.px(size), "bold" if bold else "normal"),
+                                fill=color, anchor=anchor, width=self.px(width) if width else 0, tags=("page", tag))
 
-    def text(self, x, y, text, size=13, color=TEXT, bold=False, title=False, anchor="nw", width=None, tag=""):
-        font = (TITLE_FONT if title else TEXT_FONT, -self.px(size), "bold" if bold else "normal")
-        return self.create_text(self.px(x), self.px(y), text=text, font=font, fill=color, anchor=anchor,
-                                width=self.px(width) if width else 0, tags=("page", tag))
+    def line(self, y):
+        self.create_rectangle(0, self.px(y), self.px(self.width), self.px(y) + 1, fill="#333333", width=0, tags="page")
 
-    def panel(self, x, y, w, h, opacity=0.80):
-        return self.image(x, y, self.shape(w, h, 12, "#1a1511", "#3a2f22", opacity))
+    def shape(self, w, h, radius, fill, border, sign=None):
+        """A rectangle with round corners, with a check mark or a dot in it."""
+        key = (w, h, radius, fill, border, sign)
+        if key not in self.shapes:
+            n = 4       # drawn larger and scaled down, for smooth edges
+            a, b = self.px(w) * n, self.px(h) * n
+            image = Image.new("RGB", (a, b), BACK)
+            d = ImageDraw.Draw(image)
+            d.rounded_rectangle([0, 0, a - 1, b - 1], self.px(radius) * n, fill, border, n * max(1, int(self.scale_by)))
+            if sign == "check":
+                d.line([a * .25, b * .52, a * .43, b * .70, a * .76, b * .33], "#ffffff", round(a * .11), "curve")
+            elif sign == "dot":
+                d.ellipse([a * .31, b * .31, a * .69, b * .69], "#ffffff")
+            self.shapes[key] = ImageTk.PhotoImage(image.resize((a // n, b // n), Image.LANCZOS))
+        return self.shapes[key]
 
-    def new_page(self, dim=False):
+    def right_of(self, item):
+        return self.bbox(item)[2] / self.scale_by
+
+    def new_page(self):
         for control in self.controls:
             control.remove()
         self.controls, self.current = [], None
         self.delete("page")
-        self.itemconfig(self.background, image=self.backgrounds[dim])
+        self.config(cursor="")
 
     # ---- keyboard
     def _next(self, step):
@@ -157,20 +113,24 @@ class Canvas(tk.Canvas):
 
 
 class Control:
-    """Something the mouse and the keyboard can use. The items on the canvas share self.tag."""
+    """Something the mouse and the keyboard can use. Its items on the canvas share self.tag."""
     enabled = True
 
     def __init__(self, canvas, x, y, w, h):
-        self.canvas, self.box = canvas, (x, y, w, h)
+        self.canvas = canvas
         self.tag = "control%d" % id(self)
         self.over = self.marked = False
+        self.area = canvas.create_rectangle(0, 0, 0, 0, fill=BACK, width=0, tags=("page", self.tag))
+        self.place(x, y, w, h)
         canvas.controls.append(self)
+        canvas.tag_bind(self.tag, "<Enter>", lambda e: self._hover(True))
+        canvas.tag_bind(self.tag, "<Leave>", lambda e: self._hover(False))
+        canvas.tag_bind(self.tag, "<ButtonRelease-1>", self._clicked)
 
-    def listen(self):
-        c = self.canvas
-        c.tag_bind(self.tag, "<Enter>", lambda e: self._hover(True))
-        c.tag_bind(self.tag, "<Leave>", lambda e: self._hover(False))
-        c.tag_bind(self.tag, "<ButtonRelease-1>", self._clicked)
+    def place(self, x, y, w, h):
+        """Where it reacts to the mouse."""
+        self.box = (x, y, w, h)
+        self.canvas.coords(self.area, *map(self.canvas.px, (x, y, x + w, y + h)))
 
     def _hover(self, over):
         self.over = over
@@ -178,10 +138,13 @@ class Control:
         self.draw()
 
     def _clicked(self, event):
-        x, y, w, h = map(self.canvas.px, self.box)
-        if self.enabled and x <= event.x <= x + w and y <= event.y <= y + h:
+        x0, y0, x1, y1 = self.canvas.coords(self.area)
+        if self.enabled and x0 <= event.x <= x1 and y0 <= event.y <= y1:
             self.canvas.select(self)
-            self.press()
+            self.press_at(event.x / self.canvas.scale_by)
+
+    def press_at(self, _x):
+        self.press()
 
     def selected(self, yes, by_keyboard=False):
         self.marked = yes and by_keyboard       # the frame would only distract with the mouse
@@ -198,7 +161,7 @@ class Control:
         self.enable(yes)
 
     def remove(self):
-        self.canvas.config(cursor="")
+        pass
 
     def draw(self):
         raise NotImplementedError
@@ -208,30 +171,19 @@ class Control:
 
 
 class Button(Control):
-    STYLES = {      # fill, fill under the mouse, border, text
-        "gold": (("#e2bd74", "#a97b35"), ("#f3d291", "#bd8c40"), "#f0d8a4", "#24180a"),
-        "quiet": ("#2a2119", "#3b2e21", "#57462f", TEXT),
-        "red": (("#8d3527", "#5f2018"), ("#a84333", "#73281e"), "#b4604f", "#fbeee6")}
-
-    def __init__(self, canvas, x, y, w, h, text, command, style="quiet", size=14):
+    def __init__(self, canvas, x, y, w, h, text, command, main=False):
         super().__init__(canvas, x, y, w, h)
-        self.command, self.style = command, style
-        self.back = canvas.image(x, y, "", tag=self.tag)
-        self.label = canvas.text(x + w / 2, y + h / 2 - 1, text, size, bold=style != "quiet", anchor="center", tag=self.tag)
-        self.listen()
+        self.command, self.main = command, main
+        self.back = canvas.create_image(canvas.px(x), canvas.px(y), anchor="nw", tags=("page", self.tag))
+        self.label = canvas.text(x + w / 2, y + h / 2, text, size=15 if main else 13, bold=main, anchor="center", tag=self.tag)
         self.draw()
 
     def draw(self):
-        fill, hover, border, color = self.STYLES[self.style]
-        x, y, w, h = self.box
+        fill, border, color = (ACCENT_OVER if self.over else ACCENT, None, "#ffffff") if self.main else (
+            "#383838" if self.over else FIELD, LINE, TEXT)
         if not self.enabled:
-            fill, border, color = "#241d17", "#3a3026", "#85796a"
-        elif self.over:
-            fill = hover
-        if self.marked:
-            border = "#ffffff"
-        shine = 0.10 if self.enabled and self.style != "quiet" else 0
-        self.canvas.itemconfig(self.back, image=self.canvas.shape(w, h, 8, fill, border, thick=2 if self.marked else 1, shine=shine))
+            fill, border, color = FIELD, None, "#777777"
+        self.canvas.itemconfig(self.back, image=self.canvas.shape(*self.box[2:], 3, fill, "#ffffff" if self.marked else border))
         self.canvas.itemconfig(self.label, fill=color)
 
     def set_text(self, text):
@@ -242,42 +194,66 @@ class Button(Control):
 
 
 class Link(Control):
-    """A word that can be clicked."""
+    """Words that can be clicked."""
 
-    def __init__(self, canvas, x, y, text, command, size=13, anchor="nw"):
-        self.label = canvas.text(x, y, text, size, GOLD, anchor=anchor)
-        x0, y0, x1, y1 = (v / canvas.scale_by for v in canvas.bbox(self.label))
-        super().__init__(canvas, x0, y0, x1 - x0, y1 - y0)
-        canvas.addtag_withtag(self.tag, self.label)
-        self.command, self.size = command, size
-        self.listen()
+    def __init__(self, canvas, x, y, text, command, anchor="nw"):
+        super().__init__(canvas, x, y, 0, 0)
+        self.label = canvas.text(x, y, text, anchor=anchor, tag=self.tag)
+        self.command = command
+        self.set_text(text)
+
+    def set_text(self, text):
+        c = self.canvas
+        c.itemconfig(self.label, text=text)
+        self.show(bool(text))
+        if text:
+            x0, y0, self.right, y1 = (v / c.scale_by for v in c.bbox(self.label))
+            self.place(x0, y0, self.right - x0, y1 - y0)
 
     def draw(self):
-        style = "underline" if self.over or self.marked else "normal"
-        self.canvas.itemconfig(self.label, font=(TEXT_FONT, -self.canvas.px(self.size), style))
+        self.canvas.itemconfig(self.label, fill="#ffffff" if self.over or self.marked else TEXT, font=(
+            self.canvas.font, -self.canvas.px(13), "underline"))
 
     def press(self):
         self.command()
 
 
-class Toggle(Control):
-    def __init__(self, canvas, x, y, text, value, command=None, width=400):
-        super().__init__(canvas, x, y, 44, 24)
-        self.value, self.command = value, command
-        self.back = canvas.image(x, y, "", tag=self.tag)
-        self.knob = canvas.image(x, y + 3, "", tag=self.tag)
-        label = canvas.text(x + 56, y + 2, text, 13, width=width, tag=self.tag)
-        x1, y1 = canvas.bbox(label)[2:]
-        self.box = (x, y, x1 / canvas.scale_by - x, max(24, y1 / canvas.scale_by - y))
-        self.listen()
+class Tab(Control):
+    """One of the words at the top."""
+
+    def __init__(self, canvas, x, y, text, active, command):
+        super().__init__(canvas, x, y, 0, 0)
+        self.active, self.command = active, command
+        self.label = canvas.text(x, y + 16, text, size=14, anchor="w", tag=self.tag)
+        self.right = canvas.right_of(self.label)
+        self.place(x, y, self.right - x, 34)
+        if active:
+            canvas.create_rectangle(canvas.px(x), canvas.px(y + 32), canvas.px(self.right), canvas.px(y + 34),
+                                    fill=ACCENT_OVER, width=0, tags="page")
         self.draw()
 
     def draw(self):
-        c, (x, y, _, _) = self.canvas, self.box
-        c.itemconfig(self.back, image=c.shape(44, 24, 12, "#a97b35" if self.value else "#2a2119",
-                                              "#ffffff" if self.marked else "#e2bd74" if self.value or self.over else "#57462f"))
-        c.itemconfig(self.knob, image=c.shape(18, 18, 9, "#fff6e4" if self.value else "#a89c8b"))
-        c.coords(self.knob, c.px(x + (23 if self.value else 3)), c.px(y + 3))
+        self.canvas.itemconfig(self.label, fill=TEXT if self.active or self.over or self.marked else DIM)
+
+    def press(self):
+        self.command()
+
+
+class Check(Control):
+    """A box to tick."""
+
+    def __init__(self, canvas, x, y, text, value, command=None):
+        super().__init__(canvas, x, y, 0, 0)
+        self.value, self.command = value, command
+        self.back = canvas.create_image(canvas.px(x), canvas.px(y + 2), anchor="nw", tags=("page", self.tag))
+        self.label = canvas.text(x + 25, y + 10, text, anchor="w", tag=self.tag)
+        self.place(x, y, canvas.right_of(self.label) - x, 20)
+        self.draw()
+
+    def draw(self):
+        border = "#ffffff" if self.marked else ACCENT if self.value else DIM if self.over else "#6e6e6e"
+        self.canvas.itemconfig(self.back, image=self.canvas.shape(16, 16, 2, ACCENT if self.value else BACK, border,
+                                                                  "check" if self.value else None))
 
     def set(self, value):
         self.value = value
@@ -290,26 +266,26 @@ class Toggle(Control):
 
 
 class Choice(Control):
-    """One of a few, side by side. Left and Right change it, too."""
+    """One of a few, side by side."""
 
-    def __init__(self, canvas, x, y, w, options, value, command=None, h=34):
-        super().__init__(canvas, x, y, w, h)
-        self.options, self.value, self.command = options, value, command     # options: [(value, text), ...]
-        canvas.image(x, y, canvas.shape(w, h, 8, FIELD, LINE), tag=self.tag)
-        self.part = w / len(options)
-        self.mark = canvas.image(x, y, "", tag=self.tag)
-        self.labels = [canvas.text(x + self.part * (i + .5), y + h / 2 - 1, text, 13, anchor="center", tag=self.tag)
-                       for i, (_, text) in enumerate(options)]
-        self.listen()
+    def __init__(self, canvas, x, y, options, value, command=None):
+        super().__init__(canvas, x, y, 0, 0)
+        self.values, self.value, self.command = [v for v, _ in options], value, command     # options: [(value, text), ...]
+        self.circles, self.ends, right = [], [], x
+        for _, text in options:
+            self.circles.append(canvas.create_image(canvas.px(right), canvas.px(y + 2), anchor="nw", tags=("page", self.tag)))
+            label = canvas.text(right + 23, y + 10, text, anchor="w", tag=self.tag)
+            right = canvas.right_of(label) + 22
+            self.ends.append(right)
+        self.right = right - 22
+        self.place(x, y, self.right - x, 20)
         self.draw()
 
     def draw(self):
-        c, (x, y, _, h) = self.canvas, self.box
-        i = [v for v, _ in self.options].index(self.value)
-        c.itemconfig(self.mark, image=c.shape(self.part - 4, h - 4, 6, "#4a3824", "#ffffff" if self.marked else GOLD))
-        c.coords(self.mark, c.px(x + i * self.part + 2), c.px(y + 2))
-        for k, label in enumerate(self.labels):
-            c.itemconfig(label, fill=TEXT if k == i else DIM)
+        for value, circle in zip(self.values, self.circles):
+            on = value == self.value
+            border = "#ffffff" if on and self.marked else ACCENT if on else "#6e6e6e"
+            self.canvas.itemconfig(circle, image=self.canvas.shape(16, 16, 8, ACCENT if on else BACK, border, "dot" if on else None))
 
     def set(self, value):
         if value != self.value:
@@ -318,45 +294,34 @@ class Choice(Control):
             if self.command:
                 self.command(value)
 
-    def _clicked(self, event):
-        if self.enabled:
-            self.canvas.select(self)
-            i = int((event.x / self.canvas.scale_by - self.box[0]) / self.part)
-            self.set(self.options[min(max(i, 0), len(self.options) - 1)][0])
+    def press_at(self, x):
+        self.set(self.values[next(i for i, end in enumerate(self.ends) if x < end)])
 
     def press(self):
-        values = [v for v, _ in self.options]
-        self.set(values[(values.index(self.value) + 1) % len(values)])
+        self.set(self.values[(self.values.index(self.value) + 1) % len(self.values)])
 
 
 class Field(Control):
     """A line to type in."""
 
-    def __init__(self, canvas, x, y, w, text="", hint="", command=None, h=36):
-        super().__init__(canvas, x, y, w, h)
-        self.back = canvas.image(x, y, "", tag=self.tag)
-        self.entry = tk.Entry(canvas, font=(TEXT_FONT, -canvas.px(14)), bg=FIELD, fg=TEXT, insertbackground=GOLD, bd=0,
-                              relief="flat", highlightthickness=0, selectbackground="#7a5a2c", selectforeground="#ffffff",
+    def __init__(self, canvas, x, y, w, text="", command=None):
+        super().__init__(canvas, x, y, w, 30)
+        self.command = command
+        self.back = canvas.create_image(canvas.px(x), canvas.px(y), anchor="nw", tags=("page", self.tag))
+        self.entry = tk.Entry(canvas, font=(canvas.font, -canvas.px(13)), bg=FIELD, fg=TEXT, insertbackground=TEXT, bd=0,
+                              highlightthickness=0, selectbackground=ACCENT, selectforeground="#ffffff",
                               disabledbackground=FIELD, disabledforeground=DIM)
-        canvas.create_window(canvas.px(x + 11), canvas.px(y + h / 2), window=self.entry, anchor="w",
-                             width=canvas.px(w - 22), tags=("page", self.tag))
-        self.hint, self.empty = hint, False
+        canvas.create_window(canvas.px(x + 8), canvas.px(y + 15), window=self.entry, anchor="w", width=canvas.px(w - 16),
+                             tags=("page", self.tag))
         self.entry.bind("<FocusIn>", lambda e: self._focus(True))
         self.entry.bind("<FocusOut>", lambda e: self._focus(False))
-        if command:
-            self.entry.bind("<Return>", lambda e: command())
+        self.entry.bind("<Return>", lambda e: self.press())
         self.set(text)
 
     def _focus(self, yes):
         if yes and self.canvas.current is not self:
             self.canvas.select(self)
         self.marked = yes
-        if yes and self.empty:
-            self.empty = False
-            self.entry.delete(0, "end")
-            self.entry.config(fg=TEXT)
-        elif not yes:
-            self.set(self.get())
         self.draw()
 
     def selected(self, yes, by_keyboard=False):
@@ -365,17 +330,14 @@ class Field(Control):
             self.entry.select_range(0, "end")
 
     def draw(self):
-        x, y, w, h = self.box
-        self.canvas.itemconfig(self.back, image=self.canvas.shape(w, h, 8, FIELD, GOLD if self.marked else LINE))
+        self.canvas.itemconfig(self.back, image=self.canvas.shape(*self.box[2:], 3, FIELD, DIM if self.marked else LINE))
 
     def get(self):
-        return "" if self.empty else self.entry.get().strip()
+        return self.entry.get().strip()
 
     def set(self, text):
         self.entry.delete(0, "end")
-        self.empty = not text and bool(self.hint) and not self.marked
-        self.entry.insert(0, self.hint if self.empty else text)
-        self.entry.config(fg=DIM if self.empty else TEXT)
+        self.entry.insert(0, text)
         self.entry.xview_moveto(1)      # the end of a long path says more than its start
         self.draw()
 
@@ -384,29 +346,21 @@ class Field(Control):
         self.entry.config(state="normal" if yes else "disabled")
 
     def press(self):
-        pass
+        if self.command:
+            self.command()
 
     def remove(self):
         self.entry.destroy()
 
 
 class Progress:
-    """A bar that is only there while something is going on."""
+    """A thin bar on the line at height y."""
 
-    def __init__(self, canvas, x, y, w, h=6):
-        self.canvas, self.box = canvas, (x, y, w, h)
-        self.back = canvas.image(x, y, canvas.shape(w, h, h / 2, FIELD, LINE))
-        self.bar = canvas.image(x, y, "")
-        self.set(None)
+    def __init__(self, canvas, y):
+        self.canvas, self.y = canvas, canvas.px(y)
+        self.bar = canvas.create_rectangle(0, 0, 0, 0, fill=ACCENT_OVER, width=0, tags="page")
 
     def set(self, part):
         """0..1, or None to hide it"""
-        c, (x, y, w, h) = self.canvas, self.box
-        for item in (self.back, self.bar):
-            c.itemconfig(item, state="hidden" if part is None else "normal")
-        if part is not None:
-            c.itemconfig(self.bar, image=c.shape(max(h, round(w * min(part, 1))), h, h / 2, ("#f0cf8c", "#b98a40")))
-
-
-def resource(name):
-    return os.path.join(getattr(__import__("sys"), "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "art", name)
+        c = self.canvas
+        c.coords(self.bar, 0, self.y - 1, round(c.px(c.width) * min(part or 0, 1)), self.y + c.px(2))

@@ -16,6 +16,7 @@ import sys
 import time
 import urllib.request
 
+import game_setup
 import local_trust
 
 CODE = getattr(sys, "_MEIPASS", os.path.join(os.path.dirname(os.path.abspath(__file__)), "deploy"))
@@ -51,6 +52,9 @@ def network_address():
 
 
 def firewall_open():
+    """None on Linux, where only the player knows."""
+    if game_setup.in_wine():
+        return None
     return subprocess.run(["netsh", "advfirewall", "firewall", "show", "rule", "name=" + FIREWALL_RULE],
                           capture_output=True, creationflags=_HIDE).returncode == 0
 

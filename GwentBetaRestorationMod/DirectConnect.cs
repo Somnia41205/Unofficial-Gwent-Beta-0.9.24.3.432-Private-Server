@@ -38,6 +38,7 @@ namespace GwentBetaRestorationMod.Network
             public string server { get; set; }
             public string username { get; set; }
             public string user_id { get; set; }
+            public string code { get; set; }            // the account's sign-in code
             public string ai_opponents { get; set; }    // see AiMatch
             public int ai_wait_seconds { get; set; }
         }
@@ -53,6 +54,7 @@ namespace GwentBetaRestorationMod.Network
         internal static bool Active { get { return _login != null; } }
         internal static string UserId { get { return _login.user_id; } }
         internal static string UserName { get { return _login.username; } }
+        internal static string Code { get { return _login.code; } }     // null in a login.json of an older launcher
 
         // Patched by hand and not with [HarmonyPatch]: MelonLoader applies attribute patches a
         // second time, which would sign in twice.
@@ -132,7 +134,7 @@ namespace GwentBetaRestorationMod.Network
         private static bool SignInWithOurAccount(IUser __instance)
         {
             MelonLogger.Msg("[DirectConnect] signing in.");
-            __instance.SignIn(_login.username, _login.user_id);
+            __instance.SignIn(_login.username, String.IsNullOrEmpty(_login.code) ? _login.user_id : _login.code);
             ThreadPool.QueueUserWorkItem(TellRegion);
             return false;
         }

@@ -8,7 +8,7 @@ This project bundles the following third-party software. Each is distributed und
 - **MelonLoader** (Apache-2.0) and the Microsoft Visual C++ runtime are not bundled. The launcher downloads them from
   their makers when they are missing.
 
-The pictures of the launcher are drawn by `art/make_art.py` and belong to this project.
+The launcher's icon is drawn by `art/make_icon.py` and belongs to this project.
 
 ## Game data (CD PROJEKT RED)
 

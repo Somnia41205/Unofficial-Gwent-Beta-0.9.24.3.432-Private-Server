@@ -103,6 +103,15 @@ def init_db():
             PRIMARY KEY (season, user_id)
         );
     """)
+    # Columns that older databases don't have; older servers ignore them.
+    #   code: the account's sign-in code, see may_use() in server.py
+    #   code_used_from: where it was used last (a hash of the address)
+    #   told: whether an old launcher's player has heard of the new one
+    have = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
+    for column in ("code", "code_used_from", "told"):
+        if column not in have:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_code ON users (code)")
     conn.commit()
 
 
@@ -185,6 +194,25 @@ def save_user(user_dict):
         )
     )
     conn.commit()
+
+
+def get_sign_in(user_id):
+    """{"code", "code_used_from", "told"}, each of them None if it isn't set."""
+    row = _get_conn().execute("SELECT code, code_used_from, told FROM users WHERE id=?", (int(user_id),)).fetchone()
+    return dict(row) if row else {"code": None, "code_used_from": None, "told": None}
+
+
+def set_sign_in(user_id, **values):
+    conn = _get_conn()
+    for column, value in values.items():
+        assert column in ("code", "code_used_from", "told")
+        conn.execute(f"UPDATE users SET {column}=? WHERE id=?", (value, int(user_id)))
+    conn.commit()
+
+
+def get_user_by_code(code):
+    row = _get_conn().execute("SELECT id FROM users WHERE code=?", (code,)).fetchone()
+    return get_user_by_id(row["id"]) if row else None
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +481,15 @@ def migrate_from_json(data_dir, users_json_path=None):
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     import sys
-    data_dir = sys.argv[1] if len(sys.argv) > 1 else DATA_DIR
+    args = sys.argv[1:]
+    if args[:1] in (["code"], ["forget-code"]) and len(args) == 2:
+        # For a player who lost the sign-in code. After forget-code the user ID opens the account once more.
+        init_db()
+        account = get_user_by_username(args[1]) or sys.exit("No account with this name.")
+        if args[0] == "forget-code":
+            set_sign_in(account["id"], code=None, code_used_from=None)
+        print("User ID:", account["id"], " Sign-in code:", get_sign_in(account["id"])["code"] or "none")
+        sys.exit()
+    data_dir = args[0] if args else DATA_DIR
     print(f"[MIGRATE] Migrating from {data_dir} into {DB_PATH}")
     migrate_from_json(data_dir)

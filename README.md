@@ -3,7 +3,7 @@
 A project to restore offline and online functionality to Gwent's Beta version, currently focused on v0.9.24.3.432.
 
 A mod connects the game to a private server that stands in for the now-defunct one. The launcher sets
-everything up, keeps itself up to date and can also run a server on your own PC.
+everything up, keeps itself up to date if you like and can also run a server on your own PC.
 
 ## To play
 - You need your own version of exactly Gwent 0.9.24.3.432 to be able to play. Make sure it is unmodified.

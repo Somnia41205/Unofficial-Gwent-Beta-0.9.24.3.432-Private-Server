@@ -5,9 +5,9 @@ The launcher can run a server for you and your friends. For one that runs around
 
 ## Quick start
 
-1. Open the launcher and go to **Host**. Click **Start**. The server runs as long as the launcher is open.
-2. Click **Let friends connect** once, if the button is there. It adds a rule to Windows Firewall, which needs your
-   permission.
+1. Open the launcher and go to **Host**. Click **Start**. The server runs as long as the launcher does. To close the
+   window meanwhile, tick **Keep running in the background when I close this window** in the settings.
+2. Click **Let them in** once, if it is there. It adds a rule to Windows Firewall, which needs your permission.
 3. Give your friends the address on that page. In their launcher they choose **Other** as the server and enter it.
 4. To play on it yourself, click **Play on this server**, or choose **This PC** as the server in the settings.
 
@@ -23,9 +23,9 @@ Accounts are separate for each server, so everyone creates a new one on yours.
 
 ## Rules and data
 
-- **Ranked matches against the AI count for the rank** and the season of the **Midwinter Hunt** can be changed on the
-  page, also while the server runs.
-- **Open the server's folder** shows the accounts and progress (`gwent.db`) and the log (`server.log`). Copy the folder
+- Whether **AI matches** count for the rank and the season of the **Midwinter Hunt** can be changed on the page, also
+  while the server runs.
+- **Open server folder** shows the accounts and progress (`gwent.db`) and the log (`server.log`). Copy the folder
   to make a backup.
 - Did you host with the older `GwentServerHost.exe`? Put the new launcher into the same folder. It uses the accounts in
   the `data` folder there.
@@ -38,6 +38,6 @@ mod. Otherwise decks show the wrong cards.
 ## Troubleshooting
 
 - **"Another program uses port ..."** A server is already running, maybe in another launcher or the old host program.
-- **"The server did not start."** The message names the log file with the reason.
+- **"The server did not start."** The message names the log file with the reason. **Copy report** contains its end.
 - **Friends get "No answer from the server".** Check that they use the address from the page, that the firewall lets
   them in, and, over the internet, that the ports are forwarded.

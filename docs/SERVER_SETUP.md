@@ -80,6 +80,19 @@ puts the old one back.
 
 Update the server **before** you publish a new launcher. Players with older launchers can go on playing.
 
+## After a release
+
+If you publish launchers yourself (see the [README](../README.md#building-the-launcher)), copy the release's
+`update.json` to the server as well:
+
+```bash
+scp static/update.json ubuntu@<YOUR_PUBLIC_IP>:gwent/static/
+ssh ubuntu@<YOUR_PUBLIC_IP> sudo cp gwent/static/update.json /opt/gwent-server/static/
+```
+
+Launchers then also find the new version when GitHub can't be reached. And players with a launcher up to v1.0.3, which
+can't update itself, see a message in the game once that there is a new one.
+
 ---
 
 ## 3. Share the address
@@ -105,6 +118,15 @@ sqlite3 /opt/gwent-server/data/gwent.db \
 sqlite3 /opt/gwent-server/data/gwent.db \
   "SELECT id, username FROM users;"
 ```
+
+### A player lost the sign-in code
+
+```bash
+sudo -u gwent GWENT_DATA_DIR=/opt/gwent-server/data python3 /opt/gwent-server/db.py code <name>
+```
+
+It prints the code. Make sure that it's really the player who asks. With `forget-code` instead of `code`, the account
+gets a new code the next time somebody signs in with its user ID.
 
 ---
 

@@ -49,7 +49,7 @@ namespace GwentBetaRestorationMod.Network
 
         public void SendMessage(Room room, ChatMessage message, Action<ChatMessageInfo> messageInfoCallback, Action<Exception> onFailure)
         {
-            string body = JsonConvert.SerializeObject(new { username = DirectConnect.UserName, id = DirectConnect.UserId, to = room.RoomID.ToString(), text = message.Message });
+            string body = JsonConvert.SerializeObject(new { username = DirectConnect.UserName, id = DirectConnect.UserId, code = DirectConnect.Code, to = room.RoomID.ToString(), text = message.Message });
             ThreadPool.QueueUserWorkItem(delegate (object state)
             {
                 bool delivered = false;

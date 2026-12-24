@@ -13,13 +13,18 @@ real matches against other people.
 
 ## What you can do
 
-- **Make an account** and sign in.
+- **Make an account** and stay signed in. A sign-in code opens it on another PC.
 - **Build decks** from your collection.
 - **Play against the AI** in practice matches and challenges. In practice you can pick your
   opponent, including twelve new ones with their own decks, and the difficulty: the original AI,
   or a new one from Easy to Expert.
 - **Play online against other people** on the server through casual
   matchmaking — the main event.
+- **Casual and ranked players meet** when nobody in their own mode is there after 15 seconds. Each
+  gets the rewards of the mode they chose, so ranked players still win points. If you don't want
+  that, choose **Casual only** or **Ranked only** as your opponents on the match setup screen.
+- **Hear when somebody is looking for a match,** in the game's menus and, if you like, from the
+  launcher while you do something else.
 - **An AI opponent when nobody is around:** casual, ranked and the Arena offer one after 45
   seconds, with the same rewards. On the match setup screen you can also choose to always play
   against the AI, or never. These opponents have made-up player profiles and play as well as

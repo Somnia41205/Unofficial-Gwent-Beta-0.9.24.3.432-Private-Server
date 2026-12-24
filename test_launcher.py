@@ -27,6 +27,7 @@ import launcher  # noqa: E402
 import local_trust  # noqa: E402
 import release  # noqa: E402
 import server  # noqa: E402
+import tray  # noqa: E402
 import updater  # noqa: E402
 
 
@@ -192,31 +193,37 @@ class Server(unittest.TestCase):
         launcher.SERVER_PORT = s.server_address[1]
 
     def test_account_and_visibility(self):
-        uid, name = launcher.register_user("127.0.0.1", "Newcomer", False)
-        self.assertEqual(name, "Newcomer")
-        self.assertEqual(launcher.login_user("127.0.0.1", "newcomer", str(uid)), (uid, "Newcomer"))
-        with self.assertRaisesRegex(launcher.ServerError, "do not match"):
-            launcher.login_user("127.0.0.1", "Newcomer", "1")
+        account = launcher.register_user("127.0.0.1", "Newcomer", False)
+        uid, code = account["user_id"], account["code"]
+        self.assertEqual((account["username"], len(code)), ("Newcomer", 16))
+        self.assertEqual(launcher.login_user("127.0.0.1", code), account)
+        self.assertEqual(launcher.login_user("127.0.0.1", uid), account)        # an older launcher on this PC knows only that
+        with self.assertRaisesRegex(launcher.ServerError, "no account with this sign-in code"):
+            launcher.login_user("127.0.0.1", "WRONG")
         with self.assertRaisesRegex(launcher.ServerError, "^Username already taken"):
             launcher.register_user("127.0.0.1", "newcomer", False)
         server._last_seen[uid] = time.time()
         player, = launcher.ask_server("127.0.0.1", "/online")["players"]
         self.assertEqual((player["name"], player["status"]), ("Newcomer", "menus"))
-        me = {"username": "Newcomer", "id": uid}
+        me = {"username": "Newcomer", "id": uid, "code": code}
         self.assertEqual(launcher.ask_server("127.0.0.1", "/online/visibility", me), {"visible": True})
         launcher.ask_server("127.0.0.1", "/online/visibility", dict(me, visible=False))
         self.assertEqual(launcher.ask_server("127.0.0.1", "/online/visibility", me), {"visible": False})
-        self.assertEqual(launcher.ask_server("127.0.0.1", "/online"), {"players": []})
+        self.assertEqual(launcher.ask_server("127.0.0.1", "/online"), {"players": [], "searching": []})
 
     def test_server_not_there(self):
         with mock.patch.object(launcher, "SERVER_PORT", 1), self.assertRaisesRegex(launcher.ServerError, "No answer"):
             launcher.ask_server("127.0.0.1", "/online")
 
     def test_online_text(self):
-        self.assertEqual(launcher.describe_online([]), ("Nobody is playing right now", []))
+        self.assertEqual(launcher.describe_online([]), ("Nobody is playing right now.", []))
         title, lines = launcher.describe_online([{"name": "A", "status": "playing"}, {"name": "B", "status": "searching:quick"}])
         self.assertEqual(title, "2 players online")
         self.assertEqual(lines, [("A", "playing"), ("B", "looking for a match (casual)")])
+        # B is in both lists, somebody else doesn't want to be seen
+        title, lines = launcher.describe_online([{"name": "B", "status": "searching:quick"}],
+                                                [{"name": "B", "type": "quick"}, {"name": "", "type": "ranked"}])
+        self.assertEqual((title, lines[1:]), ("2 players online", [("Someone", "looking for a match (ranked)")]))
 
     def test_every_server_has_its_own_account(self):
         # as launchers up to v1.0.3 saved it
@@ -224,22 +231,46 @@ class Server(unittest.TestCase):
         cfg = launcher.load_config()
         self.assertFalse(launcher.use_server(cfg, "second"))
         self.assertNotIn("user_id", cfg)
-        launcher.remember_account(cfg, 6, "M")
+        launcher.use_account(cfg, {"username": "M", "user_id": 6, "code": "C6"})
+        launcher.use_account(cfg, {"username": "O", "user_id": 7, "code": "C7"})
         self.assertTrue(launcher.use_server(cfg, "first"))
-        self.assertEqual((cfg["username"], cfg["user_id"], cfg["server_ip"]), ("N", 5, "first"))
+        self.assertEqual((cfg["username"], cfg["user_id"], cfg.get("code"), cfg["server_ip"]), ("N", 5, None, "first"))
         launcher.save_config(cfg)
         cfg = launcher.load_config()
         self.assertTrue(launcher.use_server(cfg, "second"))
-        self.assertEqual((cfg["username"], cfg["user_id"], cfg["gwent_path"]), ("M", 6, "g"))
+        self.assertEqual((cfg["username"], cfg["user_id"], cfg["code"], cfg["gwent_path"]), ("O", 7, "C7", "g"))
+        launcher.use_account(cfg, {"username": "M2", "user_id": 6, "code": "C6"})       # renamed
+        self.assertEqual([a["username"] for a in launcher.accounts(cfg)], ["M2", "O"])
 
     def test_login_for_the_mod(self):
-        launcher.write_login({"server_ip": "h", "username": "N", "user_id": 5})
+        cfg = {"server_ip": "h", "username": "N", "user_id": 5}
+        login = {"server": "h", "username": "N", "user_id": "5"}
         self.assertTrue(launcher.LOGIN_FILE.startswith(_tmp.name))
-        with open(launcher.LOGIN_FILE) as f:
-            self.assertEqual(json.load(f), {"server": "h", "username": "N", "user_id": "5"})
-        launcher.write_login({"server_ip": "h", "username": "N", "user_id": 5, "ai_opponents": "never"})
-        with open(launcher.LOGIN_FILE) as f:
-            self.assertEqual(json.load(f)["ai_opponents"], "never")
+        for more in ({}, {"code": "C", "ai_opponents": "never"}):
+            launcher.write_login({**cfg, **more})
+            with open(launcher.LOGIN_FILE) as f:
+                self.assertEqual(json.load(f), {**login, **more})
+
+
+class Tray(unittest.TestCase):
+    def test_the_launcher_runs_only_once(self):
+        """Without an icon: that would be seen."""
+        import ctypes
+        from ctypes import wintypes
+        name, opened = os.path.join(_tmp.name, "config"), []
+        self.assertFalse(tray.bring_forward(name))
+        first = tray.Tray(name, launcher.ui.resource("launcher.ico"), "Test", lambda: opened.append(1), None)
+        try:
+            self.assertTrue(first.window and first.icon.icon)
+            self.assertFalse(tray.bring_forward("another user's"))
+            self.assertTrue(tray.bring_forward(name))
+            message = wintypes.MSG()
+            while tray.user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):
+                tray.user32.DispatchMessageW(ctypes.byref(message))
+            self.assertEqual(opened, [1])
+        finally:
+            first.close()
+        self.assertFalse(tray.bring_forward(name))
 
 
 class Update(unittest.TestCase):
@@ -270,19 +301,20 @@ class Update(unittest.TestCase):
         found = updater.find_update(current, self.address)
         return found and ".".join(map(str, found["version"]))
 
-    def install(self, came_up=True):
+    def install(self, came_up=True, hidden=False):
         class Child:
             def poll(self): return None if came_up else 1
             def kill(self): pass
             def wait(self): pass
 
         def popen(cmd, env):
+            self.assertEqual(cmd, [self.exe, "--updated"] + ["--hidden"] * hidden)
             self.assertEqual(env["PYINSTALLER_RESET_ENVIRONMENT"], "1")
             if came_up:
                 updater.confirm_started(cmd[0])
             return Child()
         with mock.patch.object(updater.subprocess, "Popen", popen):
-            updater.install(updater.find_update("2.0.0"), self.exe)
+            updater.install(updater.find_update("2.0.0"), self.exe, hidden=hidden)
 
     def program(self):
         with open(self.exe, "rb") as f:
@@ -331,7 +363,7 @@ class Update(unittest.TestCase):
 
     def test_update_and_tidy_up(self):
         self.release()
-        self.install()
+        self.install(hidden=True)
         self.assertEqual(self.program(), b"new program")
         updater.remove_old(self.exe)
         self.assertEqual(os.listdir(self.app), ["GwentBetaLauncher.exe"])
@@ -367,6 +399,7 @@ class Update(unittest.TestCase):
 
 class Window(unittest.TestCase):
     """Every page, operated like a player does, without showing the window."""
+    windows = []        # Python must not clean one up in another thread
 
     def setUp(self):
         s = server.ThreadedHTTPServer(("127.0.0.1", 0), server.DirectHandler)
@@ -376,19 +409,22 @@ class Window(unittest.TestCase):
         self.game = folder()
         put(self.game, "Gwent.exe")
         put(self.game, "Gwent_Data", "Managed", "Assembly-CSharp.dll")
-        if os.path.exists(launcher.CONFIG_FILE):
-            os.remove(launcher.CONFIG_FILE)
+        for name in (launcher.CONFIG_FILE, launcher.LOG_FILE):
+            if os.path.exists(name):
+                os.remove(name)
         self.errors = []
         for target, name, value in (
                 (launcher, "SERVER_PORT", s.server_address[1]), (launcher, "COMMUNITY", "127.0.0.1"),
                 (launcher, "THIS_PC", "this pc"), (launcher, "find_gwent", lambda: self.game),
                 (launcher.Launcher, "deiconify", lambda w: None), (launcher.Launcher, "prepare_game", lambda w, g: None),
-                (launcher.host, "firewall_open", lambda: False),
+                (launcher.host, "firewall_open", lambda: False), (launcher.tray, "Tray", mock.MagicMock()),
+                (launcher.host.Server, "answers", staticmethod(lambda: False)),     # a real one may be running on this PC
                 (launcher.Launcher, "report_callback_exception", lambda w, *error: self.errors.append(error))):
             p = mock.patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
         self.app = launcher.Launcher()
+        self.windows.append(self.app)
         self.addCleanup(self.app.destroy)
         self.addCleanup(lambda: self.assertEqual(self.errors, []))
 
@@ -404,100 +440,183 @@ class Window(unittest.TestCase):
         return next(c for c in self.app.canvas.controls if isinstance(c, kind) and (
             text is None or self.app.canvas.itemcget(c.label, "text") == text))
 
+    def button(self, text):
+        return self.control(launcher.ui.Button, text)
+
+    def link(self, text):
+        return self.control(launcher.ui.Link, text)
+
+    def field(self):
+        return next(c for c in self.app.canvas.controls if isinstance(c, launcher.ui.Field) and c.enabled)
+
+    def choice(self, value):
+        """The one that has this value to choose."""
+        return next(c for c in self.app.canvas.controls if isinstance(c, launcher.ui.Choice) and value in c.values)
+
     def texts(self):
         c = self.app.canvas
         return "\n".join(c.itemcget(i, "text") for i in c.find_all() if c.type(i) == "text" and c.itemcget(i, "state") != "hidden")
 
-    def fields(self):
-        return [c for c in self.app.canvas.controls if isinstance(c, launcher.ui.Field) and c.enabled]
+    def with_account(self, page, name="Somebody"):
+        account = launcher.register_user("127.0.0.1", name, False)
+        self.app.cfg.update(gwent_path=self.game, server_ip="127.0.0.1")
+        launcher.use_account(self.app.cfg, account)
+        launcher.save_config(self.app.cfg)
+        self.app.show(page)
+        return account
 
     def test_from_the_first_start_to_playing(self):
-        button = launcher.ui.Button
         self.assertEqual(self.app.page, "setup")
-        self.control(button, "Install and play").press()
-        self.assertEqual(self.app.status[0], "Enter a player name.")
-        self.fields()[-1].set("Window player")
-        self.control(button, "Install and play").press()
+        self.button("Install").press()
+        self.assertEqual((self.app.status[0], self.app.trouble), ("Enter a name.", False))
+        name = [c for c in self.app.canvas.controls if isinstance(c, launcher.ui.Field)][-1]
+        name.set("Window player")
+        self.button("Install").press()
         self.until(lambda: self.app.page == "play")
-        self.assertIn("Welcome back, Window player", self.texts())
-        self.until(lambda: "Nobody is playing right now" in self.texts())
-        uid = self.app.cfg["user_id"]
+        self.assertIn("Window player on the community server", self.texts())
+        self.until(lambda: "Nobody is playing right now." in self.texts())
+        uid, code = self.app.cfg["user_id"], self.app.cfg["code"]
 
         started = []
 
         class Game:
             def __init__(self, cmd, cwd): started.append(cmd)
-            def wait(self): pass
+            def wait(self): return 0
         with mock.patch.object(launcher.subprocess, "Popen", Game), mock.patch.object(self.app, "iconify"):
-            self.control(button, "PLAY").press()
-            self.assertFalse(self.control(button).enabled)      # not twice
+            self.button("Play").press()
+            self.assertFalse(self.button("Playing").enabled)    # not twice
             self.until(lambda: self.app.busy is None)
         self.assertEqual(started, [[os.path.join(self.game, "Gwent.exe")]])
         with open(launcher.LOGIN_FILE) as f:
-            self.assertEqual(json.load(f), {"server": "127.0.0.1", "username": "Window player", "user_id": str(uid)})
+            self.assertEqual(json.load(f), {"server": "127.0.0.1", "username": "Window player", "user_id": str(uid), "code": code})
 
         self.app.show("settings")
-        self.assertIn(str(uid), self.texts())
-        self.fields()[0].set("New name")
-        self.control(button, "Change").press()
+        self.field().set("New name")
+        self.button("Change").press()
         self.until(lambda: self.app.status[0] == "Your name is now New name.")
-        toggle = self.control(launcher.ui.Toggle)
-        toggle.press()
+        self.control(launcher.ui.Check).press()
         self.until(lambda: launcher.ask_server("127.0.0.1", "/online/visibility", self.app.me()) == {"visible": False})
         self.app.show("settings")
-        toggle = self.control(launcher.ui.Toggle)
-        self.until(lambda: not toggle.value)        # the server remembers it
+        check = self.control(launcher.ui.Check)
+        self.until(lambda: not check.value)        # the server remembers it
 
-        self.control(launcher.ui.Link, "Sign out").press()
-        self.assertEqual(self.app.page, "setup")
-        self.assertFalse(os.path.exists(launcher.LOGIN_FILE))
-        next(c for c in self.app.canvas.controls if isinstance(c, launcher.ui.Choice) and c.value is True).press()
-        self.fields()[-2].set("New name")
-        self.fields()[-1].set("5")
-        self.control(button, "Install and play").press()
-        self.until(lambda: "do not match" in self.app.status[0])
-        self.fields()[-1].set(str(uid))
-        self.control(button, "Install and play").press()
+    def test_another_account_and_back(self):
+        first = self.with_account("settings", "First one")
+        self.link("Copy sign-in code").press()
+        self.until(lambda: self.app.status[0].startswith("Copied."))
+        self.assertEqual(self.app.clipboard_get(), first["code"])
+
+        self.link("Use another account").press()
+        self.assertEqual(self.choice("new").values, ["new", "old"])     # not the one in use
+        self.field().set("Second one")
+        self.button("Continue").press()
         self.until(lambda: self.app.page == "play")
+        self.assertEqual(self.app.cfg["username"], "Second one")
+
+        self.app.show("setup")
+        self.assertEqual(self.choice("new").value, first["user_id"])    # nothing has to be remembered
+        self.choice("new").set("old")
+        self.field().set("nonsense")
+        self.button("Continue").press()
+        self.until(lambda: "no account with this sign-in code" in self.app.status[0])
+        self.assertTrue(self.link("Copy report").enabled)
+        self.field().set(" %s " % first["code"].lower())
+        self.button("Continue").press()
+        self.until(lambda: self.app.page == "play")
+        self.assertEqual((self.app.cfg["username"], [a["username"] for a in launcher.accounts(self.app.cfg)]),
+                         ("First one", ["First one", "Second one"]))
 
     def test_another_server_and_back(self):
-        self.app.cfg.update(gwent_path=self.game, server_ip="127.0.0.1")
-        launcher.remember_account(self.app.cfg, 1, "Somebody")
-        launcher.save_config(self.app.cfg)
-        self.app.show("settings")
-        choice = self.control(launcher.ui.Choice)
-        self.assertEqual(choice.value, "127.0.0.1")
-        choice.set("")
-        self.fields()[-1].set("elsewhere.example")
-        self.control(launcher.ui.Button, "Use this server").press()
+        self.with_account("settings", "Traveller")
+        servers = self.choice("this pc")
+        self.assertEqual(servers.value, "127.0.0.1")
+        servers.set("")
+        address = [c for c in self.app.canvas.controls if isinstance(c, launcher.ui.Field)][-1]
+        address.set("elsewhere.example")
+        self.button("Use").press()
         self.assertEqual(self.app.page, "setup")            # no account there yet
-        self.control(launcher.ui.Button, "Back").press()
-        self.assertEqual((self.app.page, self.app.cfg["server_ip"], self.app.cfg["username"]), ("play", "127.0.0.1", "Somebody"))
+        self.assertIn("Account on elsewhere.example", self.texts())
+        self.link("Back").press()
+        self.assertEqual((self.app.page, self.app.cfg["server_ip"], self.app.cfg["username"]), ("play", "127.0.0.1", "Traveller"))
 
     def test_an_account_the_server_does_not_know(self):
         self.app.cfg.update(gwent_path=self.game, server_ip="127.0.0.1")
-        launcher.remember_account(self.app.cfg, 1, "Nobody")
+        launcher.use_account(self.app.cfg, {"username": "Nobody", "user_id": 1})
         self.app.show("play")
         with mock.patch.object(launcher.subprocess, "Popen") as popen:
-            self.control(launcher.ui.Button, "PLAY").press()
+            self.button("Play").press()
             self.until(lambda: self.app.busy is None)
         popen.assert_not_called()
-        self.assertEqual(self.app.status, ("Username and user ID do not match. Sign out in the settings to use another account.",
-                                           launcher.ui.RED))
+        self.assertEqual(self.app.status, ("Username and user ID do not match", launcher.ui.RED))
+        self.assertEqual((self.app.page, self.choice("old").value), ("setup", "old"))
+
+    def test_report(self):
+        account = self.with_account("settings", "Reporter")
+        put(self.game, "MelonLoader", "Latest.log", data=b"first line\n(Filename: noise)\nSystem.Exception: boom\n" + b"later\n" * 60 +
+            ("%s %s %s\\x" % (account["code"], account["user_id"], os.environ["USERPROFILE"])).encode())
+        self.app.fail("Something broke.")
+        self.link("Copy report").press()
+        self.until(lambda: self.app.status[0].startswith("Report copied."))
+        text = self.app.clipboard_get()
+        for part in ("Gwent launcher " + launcher.VERSION, "Server: 127.0.0.1, answers", "Player: Reporter", "Something broke.",
+                     "System.Exception: boom", "<code> <ID> <home>\\x", "Still to do: "):
+            self.assertIn(part, text)
+        for secret in (account["code"], str(account["user_id"]), os.environ["USERPROFILE"], "first line", "noise"):
+            self.assertNotIn(secret, text)
+
+    def test_somebody_looks_for_a_match(self):
+        self.with_account("play", "Listener")
+        told = self.app.tray.tell
+        self.app.tell_searching([{"name": "Listener", "type": "quick"}])        # that's me
+        told.assert_not_called()
+        for _ in range(2):      # not again while they go on
+            self.app.tell_searching([{"name": "Ola", "type": "ranked"}, {"name": "", "type": "quick"}])
+        told.assert_called_once_with("Ola is looking for a match (ranked).\nSomeone is looking for a match (casual).")
+        self.app.cfg["tell_searching"] = False
+        self.app.tell_searching([{"name": "Berta", "type": "ranked"}])
+        self.assertEqual(told.call_count, 1)
+
+    def test_closing_the_window(self):
+        self.with_account("settings", "Closer")
+        self.control(launcher.ui.Check, "Keep running in the background when I close this window").press()
+        self.assertTrue(launcher.load_config()["background"])
+        with mock.patch.object(self.app, "destroy") as destroy:
+            self.app.close()
+            destroy.assert_not_called()
+            self.app.tray.show.return_value = False     # no place for the icon: nobody could open it again
+            self.app.close()
+            destroy.assert_called_once()
+
+    def test_updates_only_if_wanted(self):
+        self.with_account("settings", "Updater")
+        with mock.patch.object(launcher.updater, "install", side_effect=RuntimeError("no luck")) as install, \
+                mock.patch.object(launcher.game_setup, "is_writable", lambda f: True):
+            self.control(launcher.ui.Check, "Install updates automatically (recommended)").press()
+            self.app.newer = {"version": (9, 0, 0)}
+            self.app.install_update()
+            install.assert_not_called()
+            self.app.show("play")
+            self.link("Install version 9.0.0").press()          # asked for
+            self.until(lambda: self.app.status[0] == "no luck")
+            self.app.show("settings")
+            self.app.failed = None
+            self.control(launcher.ui.Check, "Install updates automatically (recommended)").press()
+            self.until(lambda: install.call_count == 2)         # at once
+            self.until(lambda: self.app.busy is None)
+            self.app.install_update()                           # not again after it failed
+            self.assertEqual(install.call_count, 2)
 
     def test_hosting(self):
-        self.app.cfg.update(gwent_path=self.game, server_ip="127.0.0.1")
-        launcher.remember_account(self.app.cfg, 1, "Host")
-        self.app.show("host")
-        self.until(lambda: "Windows Firewall may still block them." in self.texts())
-        self.assertIn("Your server is off", self.texts())
-        self.control(launcher.ui.Toggle).press()
-        self.control(launcher.ui.Choice).set("always")
+        self.with_account("host", "Hostess")
+        self.until(lambda: "Windows may still block friends." in self.texts())
+        self.assertIn("Your server is off.", self.texts())
+        self.control(launcher.ui.Check).press()
+        self.choice("always").set("always")
         data = launcher.server_data(self.app.cfg)
         self.assertTrue(data.startswith(_tmp.name))
         self.assertEqual(launcher.host.load_settings(data), {"ranked_ai": False, "holiday": "always"})
         with mock.patch.object(self.app.server, "start", side_effect=RuntimeError("Another program uses port 7777.")):
-            self.control(launcher.ui.Button, "Start").press()
+            self.button("Start").press()
             self.until(lambda: "port 7777" in self.texts())
 
     def test_keyboard(self):

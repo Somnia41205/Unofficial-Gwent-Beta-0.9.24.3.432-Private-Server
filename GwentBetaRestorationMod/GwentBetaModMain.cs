@@ -64,6 +64,7 @@ namespace GwentBetaRestorationMod
             Network.SmartAIMatches.Apply(_harmony);
             Network.HolidayEvents.Apply(_harmony);
             Network.OnlinePlayers.Apply(_harmony);
+            Network.Searching.Apply(_harmony);
 
             _harmony.PatchAll(typeof(GwentBetaModMain).Assembly);
             LoggerInstance.Msg("All Harmony patches applied (except deferred ones).");
@@ -1874,7 +1875,7 @@ namespace GwentBetaRestorationMod
                 {
                     try
                     {
-                        string url = "http://" + Network.DirectConnect.ServerHost + ":8447/internal/game_invitations/pending/" + myId;
+                        string url = "http://" + Network.DirectConnect.ServerHost + ":8447/internal/game_invitations/pending/" + myId + Network.Searching.Question;
                         var req = (HttpWebRequest)WebRequest.Create(url);
                         req.Method = "GET";
                         req.ProtocolVersion = System.Net.HttpVersion.Version10;
@@ -1894,6 +1895,7 @@ namespace GwentBetaRestorationMod
                         }
                         if (obj != null) Network.OnlinePlayers.Heard(obj);
                         if (obj != null) Network.FriendChat.Heard(obj);
+                        if (obj != null) Network.Searching.Heard(obj);
                         // ── Friends-list sync (piggybacked on the same response) ──
                         // The server includes the authoritative friends/pending ID sets.
                         // We diff against the last known sets and drive ContactsFacade's

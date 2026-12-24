@@ -1,5 +1,6 @@
 import collections
 import functools
+import hashlib
 import itertools
 import json
 import os
@@ -8,6 +9,7 @@ import socketserver
 import ssl
 import sys
 import re
+import secrets
 import threading
 import time
 import random
@@ -828,11 +830,20 @@ def access_keys(host, client):
     return f"host-key-{host}-{match}", f"client-key-{client}-{match}"
 
 
+# Casual and ranked players meet when both have searched this long without finding somebody in their own
+# mode. Each of them is paid as if the other one had chosen the same. Whoever doesn't want that is in
+# _own_mode_only; the mod says so when it asks for invitations.
+MM_BOTH_MODES_AFTER = 15
+_own_mode_only = set()
+
+
 def find_opponent(ticket):
     """The best waiting opponent for a ticket, or None: same queue, same game version,
     closest rank, then closest points (Arena: wins), then longest waiting. Who has searched longer
     accepts a bigger difference, and one of the two accepting it is enough."""
     now = time.time()
+    others = [t for t in waiting_tickets() if t["game_version"] == ticket["game_version"] and t["id"] != ticket["id"]
+              and (t["account_id"] != ticket["account_id"] or not t["account_id"])]
 
     def distance(other):
         return (abs(other["rank"] - ticket["rank"]), abs(other["points"] - ticket["points"]), other["created"])
@@ -841,10 +852,13 @@ def find_opponent(ticket):
         waited = now - min(ticket["created"], other["created"])
         return distance(other)[0] <= max(ranks for seconds, ranks in MM_RANK_RANGE if waited >= seconds)
 
-    return min((t for t in waiting_tickets()
-                if t["type"] == ticket["type"] and t["game_version"] == ticket["game_version"]
-                and t["id"] != ticket["id"] and (t["account_id"] != ticket["account_id"] or not t["account_id"])
-                and close_enough(t)), key=distance, default=None)
+    def other_mode(other):
+        return ({other["type"], ticket["type"]} == {"quick", "ranked"}
+                and now - max(ticket["created"], other["created"]) >= MM_BOTH_MODES_AFTER
+                and not _own_mode_only & {other["account_id"], ticket["account_id"]})
+
+    same = min((t for t in others if t["type"] == ticket["type"] and close_enough(t)), key=distance, default=None)
+    return same or min((t for t in others if other_mode(t)), key=lambda t: t["created"], default=None)
 
 
 def pair_if_possible(ticket):
@@ -869,9 +883,15 @@ def pair_if_possible(ticket):
     for t, other in ((host, client), (client, host)):
         t["phase"] = 1
         t["lobby_id"] = lobby_id
+        points = other["points"]
+        if other["type"] != t["type"]:      # a casual player may have none; then it counts like an equal opponent
+            row = ranked_row(other["account_id"])
+            points = row["points"] if row else None
         _pairings[t["account_id"]] = {"type": t["type"], "time": time.time(), "opponent": other["account_id"],
-                                      "points": other["points"] if t["type"] == "ranked" else None}
-    if ticket["type"] == "ranked":
+                                      "points": points if t["type"] == "ranked" else None}
+    if host["type"] != client["type"]:
+        print(f"[MATCHMAKING] {host['type']} meets {client['type']}")
+    elif ticket["type"] == "ranked":
         print(f"[MATCHMAKING] ranks {host['rank']} and {client['rank']}, "
               f"after {time.time() - host['created']:.0f} s and {time.time() - client['created']:.0f} s")
 
@@ -907,6 +927,36 @@ def is_online(uid):
     return time.time() - _last_seen.get(uid, 0) < PRESENCE_ONLINE_WINDOW
 
 
+NEW_LAUNCHER = "github.com/Somnia41205"
+NOTICE_ID = "1"      # as the number of an invitation; real ones are higher
+# The game puts it into: Would you like to play a casual match against <b>...</b>?
+NOTICE = ("everyone who has the new launcher?</b>\n\nIt brings ranked play, the Arena, daily quests and opponents when nobody "
+          "is online, and it keeps itself up to date. Your account stays.\n\n<b>" + NEW_LAUNCHER + "</b>\n\n"
+          "Press No to close this message.<alpha=#00><b>")
+
+
+def release_is_out():
+    """The new launcher can be downloaded: release.py made this file, and it was copied here."""
+    return os.path.isfile(os.path.join(STATIC_DIR, "update.json"))
+
+
+def tell_about_new_launcher(uid):
+    """Once: launchers up to v1.0.3 can't update themselves, and all their game can show is an invitation."""
+    if USE_SQLITE and release_is_out() and _db.get_user_by_id(uid) and not _sign_in(uid)["told"]:
+        queue = _game_invitations_pending.setdefault(uid, [])
+        if not any(invitation["inv_id"] == NOTICE_ID for invitation in queue):
+            queue.append({"inv_id": NOTICE_ID, "sender_id": "0", "sender_name": NOTICE})
+
+
+def searching_players(uid=None):
+    """Who else is looking for a match right now: [{"name", "type"}], without the name of players who don't
+    want to be listed."""
+    with _mm_lock:
+        searching = [(t["account_id"], t["type"]) for t in waiting_tickets() if t["account_id"] and t["account_id"] != uid]
+    names = {who: _db.get_user_by_id(who) if USE_SQLITE and public_info(who)[0] else None for who, _ in searching}
+    return [{"name": names[who]["username"] if names[who] else "", "type": kind} for who, kind in searching]
+
+
 def online_players():
     """Who is in the game right now and wants to be seen, for the launcher and the game:
     [{"name", "status", "id", "avatar", "border", "title"}]. The id is a temporary one.
@@ -929,16 +979,53 @@ def online_players():
     return sorted(players, key=lambda p: p["name"].lower())
 
 
-def find_user_by_login(username, user_id):
-    """The account with this username, if user_id is right. The user ID acts as
-    a low-security shared secret, so opponents (who can see your username
-    in-match) can't hijack the account."""
+# ---- Signing in ----
+# An account that has been used with a launcher newer than v1.0.3 has a sign-in code. The launcher gets
+# it by itself and keeps it; players only need it to sign in on another PC. Accounts without one are
+# opened by their user ID, as before. Opponents can see user IDs, so next to a code the ID only works
+# at the address where the code was used last: older launchers there go on working.
+CODE_LETTERS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"    # without those that look alike
+
+
+def clean_code(text):
+    return re.sub(r"[^A-Z0-9]", "", str(text).upper())
+
+
+def _place(user_id, address):
+    return hashlib.sha256(f"{user_id} {address}".encode()).hexdigest()[:16]
+
+
+def _sign_in(user_id):
+    return _db.get_sign_in(user_id) if USE_SQLITE else {"code": None, "code_used_from": None}
+
+
+def may_use(user, secret, address):
+    """Whether secret, a sign-in code or a user ID, opens this account from this address."""
+    saved, place = _sign_in(user["id"]), _place(user["id"], address)
+    if saved["code"] and clean_code(secret) == saved["code"]:
+        if saved["code_used_from"] != place:
+            _db.set_sign_in(user["id"], code_used_from=place)
+        return True
+    return str(secret) == str(user["id"]) and (not saved["code"] or saved["code_used_from"] == place)
+
+
+def code_of(user, address):
+    """The account's sign-in code, a new one if it has none yet."""
+    code = _sign_in(user["id"])["code"]
+    if not code and USE_SQLITE:
+        code = "".join(secrets.choice(CODE_LETTERS) for _ in range(16))
+        _db.set_sign_in(user["id"], code=code, code_used_from=_place(user["id"], address))
+    return code
+
+
+def find_user_by_login(username, secret, address):
+    """The account with this username if secret opens it, see may_use()."""
     if USE_SQLITE:
         user = _db.get_user_by_username(username)
     else:
         user = next((u for u in _load_users_json()
                      if u.get("username", "").lower() == username.lower()), None)
-    return user if user and str(user["id"]) == str(user_id) else None
+    return user if user and may_use(user, secret, address) else None
 
 
 def load_data(user_id=None):
@@ -1639,9 +1726,16 @@ TEMPORARY_ID = re.compile(r"(?<=/users/)\d+(?=/(?:cards/)?public(?:\?|$))|(?<=[?
 class GwentHandler(BaseHTTPRequestHandler):
     timeout = 60    # for each read, so that a silent connection doesn't keep its thread
 
+    new_launcher = False    # this route is the one of launchers up to v1.0.3
+
     def match_address(self, lobby):
         """Where this player finds the relay."""
         return lobby["endpoint"]
+
+    def address(self):
+        """Where the request comes from. nginx, on this machine, says whom it is asking for."""
+        address = self.client_address[0]
+        return self.headers.get("X-Real-IP", address) if address == "127.0.0.1" else address
 
     def parse_request(self):
         """Puts the user ID in the place of a temporary one. The answer gets the temporary one again."""
@@ -1656,8 +1750,8 @@ class GwentHandler(BaseHTTPRequestHandler):
         return True
 
     def log_message(self, format, *args):
-        # Suppress noisy repeated token refresh requests
-        if "/token" in self.path and "refresh_token" in self.path:
+        # Sign-in codes and tokens don't belong in a log. Players share it when they ask for help.
+        if "/token" in self.path:
             return
         print(f"{self.command} {self.path} - {args[0]}")
 
@@ -1851,7 +1945,7 @@ class GwentHandler(BaseHTTPRequestHandler):
 
         # ---- Who is online (launcher) ----
         if path == "/online":
-            self.send_json({"players": online_players()})
+            self.send_json({"players": online_players(), "searching": searching_players()})
             return
 
         # ---- Settings of this server (mod) ----
@@ -1862,22 +1956,32 @@ class GwentHandler(BaseHTTPRequestHandler):
         # ---- GOG Auth API (auth.gog.com) ----
         # GET /token — returns fake OAuth token; extracts user_id from the
         # incoming refresh_token (format: "privateserver_{user_id}"), or checks
-        # username + user ID when the mod signs in directly.
+        # username + sign-in code or user ID when the mod signs in directly.
         if path == "/token":
-            import secrets, base64 as _b64
+            import base64 as _b64
             from urllib.parse import urlparse, parse_qs as _parse_qs
             qs = _parse_qs(urlparse(self.path).query)
             incoming_refresh = qs.get("refresh_token", [""])[0]
             if qs.get("grant_type") == ["password"]:
-                user = find_user_by_login(qs.get("username", [""])[0], qs.get("password", [""])[0])
+                user = find_user_by_login(qs.get("username", [""])[0], qs.get("password", [""])[0], self.address())
                 if user is None:
                     print(f"[AUTH] sign-in refused for {qs.get('username')}")
                     self.send_json({"error": "invalid_grant"}, status=401)
                     return
                 incoming_refresh = f"privateserver_{user['id']}"
-            # Extract user_id from "privateserver_{user_id}" token
-            if incoming_refresh.startswith("privateserver_"):
-                user_id = incoming_refresh[len("privateserver_"):]
+                if _sign_in(user["id"])["code"]:
+                    incoming_refresh += "_" + _place(_sign_in(user["id"])["code"], "token")
+            # Extract user_id from the "privateserver_{user_id}" token. Launchers up to v1.0.3 make it
+            # themselves. With a code there is a proof behind it, so the ID alone isn't enough.
+            m = re.match(r"^privateserver_(\d+)(?:_(\w+))?$", incoming_refresh)
+            if m:
+                user_id, code = m.group(1), _sign_in(m.group(1))["code"]
+                if code and m.group(2) != _place(code, "token") and not may_use({"id": user_id}, user_id, self.address()):
+                    print(f"[AUTH] refused: {user_id} has a sign-in code and is used elsewhere")
+                    self.send_json({"error": "invalid_grant"}, status=401)
+                    return
+                if not self.new_launcher:
+                    tell_about_new_launcher(int(user_id))
             else:
                 user_id = str(uid or "50069134988124048")
             # Build a fake JWT with user_id in the 'sub' claim —
@@ -2657,6 +2761,7 @@ class GwentHandler(BaseHTTPRequestHandler):
                     "id": new_id,
                     "username": username,
                     "refresh_token": f"privateserver_{new_id}",
+                    **({"code": code_of(new_user, self.address())} if self.new_launcher else {}),
                     "message": "Registration successful. Use this info to configure your client."
                 }, status=201)
             except Exception as e:
@@ -2669,7 +2774,7 @@ class GwentHandler(BaseHTTPRequestHandler):
         # ---- answer to the friend's next poll and then forgotten.                   ----
         if path == "/chat":
             body = json.loads(raw_body) if raw_body else {}
-            user = find_user_by_login(str(body.get("username", "")), body.get("id"))
+            user = find_user_by_login(str(body.get("username", "")), body.get("code") or body.get("id"), self.address())
             to, text = int(body.get("to") or 0), str(body.get("text", ""))[:500]
             delivered = bool(user and text and is_online(to) and _friends.get(user["id"], {}).get(to) == 2)
             if delivered:
@@ -2680,7 +2785,7 @@ class GwentHandler(BaseHTTPRequestHandler):
         # ---- Show or hide a player in /online. Without "visible" it only tells ----
         if path == "/online/visibility":
             body = json.loads(raw_body) if raw_body else {}
-            user = find_user_by_login(str(body.get("username", "")), body.get("id"))
+            user = find_user_by_login(str(body.get("username", "")), body.get("code") or body.get("id"), self.address())
             if user is None:
                 self.send_json({"error": "Username and user ID do not match"}, status=404)
                 return
@@ -2708,7 +2813,7 @@ class GwentHandler(BaseHTTPRequestHandler):
                         self.send_json({"error": "Username already taken"}, status=409)
                         return
                     user = _db.get_user_by_id(str(user_id))
-                    if not user:
+                    if not user or not may_use(user, body.get("code") or user_id, self.address()):
                         self.send_json({"error": "User not found"}, status=404)
                         return
                     user["username"] = new_username
@@ -2740,31 +2845,38 @@ class GwentHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(e)}, status=500)
             return
 
-        # ---- Login (verify username + user_id) ----
+        # ---- Login ----
+        # {"code"}, or {"username", "id"} for accounts without a code. Newer launchers get the code
+        # back and use it from then on.
         if path == "/login":
             try:
                 body = json.loads(raw_body) if raw_body else {}
-                username = body.get("username", "").strip()
-                claimed_id = body.get("id")
-                if not username or claimed_id in (None, ""):
-                    self.send_json({"error": "username and user ID are required"}, status=400)
+                username, user_id, code = (str(body.get(k) or "").strip() for k in ("username", "id", "code"))
+                if not code and not user_id.isdigit():
+                    self.send_json({"error": "Enter your user ID. It is a number"}, status=400)
                     return
-                try:
-                    claimed_id = int(claimed_id)
-                except (TypeError, ValueError):
-                    self.send_json({"error": "user ID must be a number"}, status=400)
-                    return
-                user = find_user_by_login(username, claimed_id)
-                # Same 404 for "no such user" and "id mismatch" so the endpoint
-                # doesn't reveal whether a username exists.
+                if code:
+                    user = _db.get_user_by_code(clean_code(code)) if USE_SQLITE else None
+                    problem = "There is no account with this sign-in code on this server"
+                else:
+                    user = _db.get_user_by_id(user_id) if USE_SQLITE else find_user_by_login(username, user_id, "")
+                    problem = "Username and user ID do not match"
+                    if user and username and user["username"].lower() != username.lower():
+                        user = None
+                if user and not may_use(user, code or user_id, self.address()):
+                    user = None
+                    problem = ("This account has a sign-in code. It is in the settings of the launcher you used last"
+                               if self.new_launcher else
+                               "This account is used with the new launcher now. Get it at " + NEW_LAUNCHER)
                 if not user:
-                    self.send_json({"error": "Username and user ID do not match"}, status=404)
+                    self.send_json({"error": problem}, status=404)
                     return
                 print(f"[LOGIN] user={user['username']!r} id={user['id']}")
                 self.send_json({
                     "id": user["id"],
                     "username": user["username"],
                     "refresh_token": f"privateserver_{user['id']}",
+                    **({"code": code_of(user, self.address())} if self.new_launcher else {}),
                     "message": "Login successful."
                 }, status=200)
             except Exception as e:
@@ -3547,8 +3659,9 @@ class InternalHandler(BaseHTTPRequestHandler):
         elif re.match(r"^/internal/friends_rev/\d+$", self.path):
             uid = int(self.path.split("/")[-1])
             self._send_json(200, {"rev": str(_friends_rev.get(uid, 0))})
-        elif re.match(r"^/internal/game_invitations/pending/\d+$", self.path):
-            target_id = int(self.path.split("/")[-1])
+        elif re.match(r"^/internal/game_invitations/pending/\d+(\?|$)", self.path):
+            target_id = int(self.path.split("?")[0].split("/")[-1])
+            (_own_mode_only.add if "own_mode_only" in self.path else _own_mode_only.discard)(target_id)
             queue = _game_invitations_pending.get(target_id, [])
             # Piggyback the friends revision so the mod's poll loop needs only
             # this one request per cycle (values are strings for the mod's
@@ -3566,11 +3679,16 @@ class InternalHandler(BaseHTTPRequestHandler):
                 "online": str(sum(uid != target_id and is_online(uid) for uid in list(_last_seen))),
                 "visible": str(public_info(target_id)[0]).lower(),
             }
+            searching = searching_players(target_id)
+            if searching:
+                rev["searching"] = json.dumps(searching)
             if target_id in _chat:
                 rev["chat"] = json.dumps(list(_chat.pop(target_id)))
             _last_seen[target_id] = __import__("time").time()
             if queue:
                 inv = dict(queue.pop(0))
+                if inv["inv_id"] == NOTICE_ID:
+                    _db.set_sign_in(target_id, told="yes")
                 inv.update(rev)
                 print(f"[GameInvite] Delivered pending invite to {target_id}: {inv}")
                 self._send_json(200, inv)
@@ -3721,6 +3839,7 @@ class DirectHandler(GwentHandler):
     path (/host/seawolf-deck.gog.com/users/1/cards), because /public means
     something else on each service. GOG's library can't do that, but its
     requests are unambiguous."""
+    new_launcher = True
 
     def parse_request(self):
         if not super().parse_request():
