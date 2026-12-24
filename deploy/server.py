@@ -163,12 +163,14 @@ MM_HOST_IP = SERVER_IP
 CELLS_PER_LEVEL = 5
 MAX_LEVEL       = 100
 
-# Per-match XP rewards (base + performance):
-#   base: a win is worth more than a loss
-#   performance bonus: extra XP for each round the player actually won
-XP_BASE_WIN       = 100   # awarded when the player wins the match
-XP_BASE_LOSS      = 25    # awarded when the player loses the match
-XP_PER_ROUND_WON  = 25    # performance bonus per round won (0..2)
+# XP per match. The client knows the values for a win and a draw (LevelDataWrapper:
+# MATCH_WON_EXP, DRAW_EXP) and shows everything else as "performance". That part came
+# from the original server, which counted the cards played (GameLogManagerHelper). How
+# much a card and a finished round are worth is known from the later version of the
+# game, which has the same 50 and 30.
+XP_RESULT   = {"win": 50, "draw": 30, "loss": 0}
+XP_ROUNDS   = (5, 20, 20)   # for finishing the first, second and third round
+XP_PER_CARD = 3             # for every card played from the hand, and the leader
 
 CROWN_TIERS = [6, 18, 42, 66]
 
@@ -237,10 +239,23 @@ def xp_within_level(experience):
     level, _ = compute_level_and_cells(experience)
     return experience - XP_TO_REACH_LEVEL[level]
 
-def compute_match_xp(won, rounds_won):
-    """Base XP (win/loss) plus a per-round-won performance bonus."""
-    base = XP_BASE_WIN if won else XP_BASE_LOSS
-    return base + XP_PER_ROUND_WON * max(0, int(rounds_won))
+def match_result(won, rounds_won):
+    """Two rounds won without winning the match is a draw."""
+    return "win" if won else "draw" if rounds_won >= 2 else "loss"
+
+def performance_xp(rounds, cards):
+    return sum(XP_ROUNDS[:rounds]) + XP_PER_CARD * cards
+
+# A challenge has no XP for winning, only performance (the client shows it that way). The
+# client doesn't report rounds and cards, so this is a usual 2:0.
+CHALLENGE_XP = performance_xp(2, 13)
+
+def match_xp(report, won, rounds_won):
+    """XP for a match the mod reported. Older mods don't tell the finished rounds, and
+    not which of the cards came from the hand."""
+    rounds = int(report.get("rounds", 3 if rounds_won == 1 else 2))
+    cards  = int(report.get("hand_cards", len(report.get("cards_played", []))))
+    return XP_RESULT[match_result(won, rounds_won)] + performance_xp(rounds, cards)
 
 def maybe_reset_daily(data):
     """Reset daily counters if the calendar day has rolled over (UTC)."""
@@ -1116,7 +1131,7 @@ def grant_goods(data, rewards):
             "items": items, "cards": cards}
 
 
-def award_match_progress(data, won, rounds_won, daily=True):
+def award_match_progress(data, won, rounds_won, xp, daily=True):
     """Give one finished match its XP and crowns, and pay the levels and daily
     rewards reached with them. Changes `data`; returns the before/after values
     and the goods in the form the broker needs. daily=False: no crowns and no
@@ -1124,7 +1139,7 @@ def award_match_progress(data, won, rounds_won, daily=True):
     maybe_reset_daily(data)
 
     xp_before = data.get("experience", 0)
-    data["experience"] = xp_before + compute_match_xp(won, rounds_won)
+    data["experience"] = xp_before + xp
     level_before, cells_before = compute_level_and_cells(xp_before)
     level_after,  cells_after  = compute_level_and_cells(data["experience"])
     data["level"]        = level_after
@@ -1402,8 +1417,7 @@ def award_rank_progress(uid, data, won, rounds_won, opponent_points=None, counts
     row, goods = join_season(uid, data)
     before = dict(row)
     if counts:
-        # Two rounds won without winning the match is a draw.
-        result = "win" if won else "draw" if rounds_won >= 2 else "loss"
+        result = match_result(won, rounds_won)
         row[{"win": "wins", "draw": "draws", "loss": "losses"}[result]] += 1
         row["points"] = max(0, row["points"] + seasons.points_change(result, row["points"], opponent_points))
         row["rank"] = max(row["rank"], seasons.rank_for(row["points"]))
@@ -1515,7 +1529,7 @@ def ranked_row(uid):
     return rows[0] if rows and rows[0]["season"] == current_season() else None
 
 
-def finish_match(uid, game_id, mode, source, won, rounds_won, opponent_points=None, cards_played=(), opponent=None):
+def finish_match(uid, game_id, mode, source, won, rounds_won, xp, opponent_points=None, cards_played=(), opponent=None):
     """Record a finished match, pay it, and tell the player's client. Each match
     pays a player once, also if it is reported twice. Returns False if it was
     already paid. cards_played: the template ids; opponent: {"user_id", "username"}."""
@@ -1525,7 +1539,7 @@ def finish_match(uid, game_id, mode, source, won, rounds_won, opponent_points=No
             print(f"[GAME FINISH] game_id={game_id} user={uid} already paid, ignoring")
             return False
         data = load_data(uid)
-        progress = award_match_progress(data, won, rounds_won, daily=mode != "arena")
+        progress = award_match_progress(data, won, rounds_won, xp, daily=mode != "arena")
         if won and mode in ("quick", "ranked"):     # for the profile page
             faction = deck_faction(data)
             data.setdefault("wins", {})[faction] = data.get("wins", {}).get(faction, 0) + 1
@@ -2771,6 +2785,7 @@ class GwentHandler(BaseHTTPRequestHandler):
         elif re.match(r"^/users/\d+/ai_matches$", path):
             paid = finish_match(uid, int(body["game_id"]), body["mode"], "client",
                                 bool(body["won"]), int(body["rounds_won"]),
+                                match_xp(body, body["won"], int(body["rounds_won"])),
                                 cards_played=body.get("cards_played", []),
                                 opponent={"user_id": 0, "username": body.get("opponent", "")})
             self.send_json({"status": "ok" if paid else "duplicate"})
@@ -2795,7 +2810,7 @@ class GwentHandler(BaseHTTPRequestHandler):
                     goods = grant_goods(data, roll_reward(find_reward("accomplishment", accomplishment=acc_type)))
                 # The client sends only the type. It is sent for wins, and a match
                 # is won with two rounds (RoundManager: Crowns >= 2).
-                progress = award_match_progress(data, True, 2)
+                progress = award_match_progress(data, True, 2, CHALLENGE_XP)
                 save_data(data, uid)
                 trigger_broker({"acc_type": acc_type,
                                 "target_user_id": str(uid) if uid else None,
@@ -3495,7 +3510,8 @@ class InternalHandler(BaseHTTPRequestHandler):
             uid        = body.get("user_id")  # Optional; relay can pass this
             pairing = _pairing(uid or 0, game_id)
             opponent = _db.get_user_by_id(pairing["opponent"]) if USE_SQLITE else None
-            if not finish_match(uid, game_id, pairing["type"], "relay", won, rounds_won, pairing["points"],
+            if not finish_match(uid, game_id, pairing["type"], "relay", won, rounds_won,
+                                match_xp(body, won, rounds_won), pairing["points"],
                                 body.get("cards_played", []),
                                 {"user_id": pairing["opponent"], "username": opponent["username"] if opponent else ""}):
                 self._send_json(200, {"status": "duplicate"})

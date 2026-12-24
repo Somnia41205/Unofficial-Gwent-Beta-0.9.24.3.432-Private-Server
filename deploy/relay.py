@@ -714,15 +714,16 @@ TARGET_ALL_PLAYERS2  = 0x03  # observed in the wild as broadcast
 
 
 def trigger_broker_profile_progress(rounds_won: int = 1, game_id: int = 0,
-                                    user_id: str = None, won: bool = None, cards_played=()):
+                                    user_id: str = None, won: bool = None, report=None):
     """Notify server.py of a regular match win so it can update XP/crowns in data.json
     and then trigger broker.py to push a profile_progress notification.
     Calls the /internal/game_finish endpoint on server.py (HTTP, no TLS, port 8444).
     rounds_won: how many rounds the local player won (1 or 2), used for crown pieces.
     user_id: GOG user ID string to target the correct per-user data file.
+    report: more about this player's match from the mod, see _reports().
     """
     try:
-        body = {"rounds_won": rounds_won, "game_id": game_id, "cards_played": cards_played}
+        body = {**(report or {}), "rounds_won": rounds_won, "game_id": game_id}
         if won is not None:
             body["won"] = bool(won)
         if user_id:
@@ -752,14 +753,37 @@ def match_winners(winner):
     return winner == 1, winner == 2
 
 
+def _reports(crowns):
+    """What server.py needs besides the result, for P1 and P2: the cards played (for
+    quests), and the finished rounds and cards played from the hand (for XP). Mods from
+    before December 2026 leave some of it out."""
+    names = {"cards_played": "c{}", "hand_cards": "h{}", "rounds": "rounds"}
+    return [{name: crowns[key.format(slot)] for name, key in names.items() if key.format(slot) in crowns}
+            for slot in (1, 2)]
+
+
+async def _finish_without_report(init_tracker, game_id, game_id_str):
+    """The match is over; give the mod's report two seconds. Without it nobody knows who
+    won, so it is a draw: both players get past the outcome screen and nobody is paid
+    for a win that wasn't one."""
+    await asyncio.sleep(2.0)
+    async with init_tracker['lock']:
+        if init_tracker.get('game_finish_triggered'):
+            log.info("Fallback skipped: CrownsReport already handled game_id=%s", game_id_str)
+            return
+        init_tracker['game_finish_triggered'] = True
+    log.warning("CrownsReport not received; counting the match as a draw game_id=%s", game_id_str)
+    await _fire_game_finish_from_crowns(init_tracker, game_id, game_id_str, 2, False, 2, False, {}, {})
+
+
 async def _fire_game_finish_from_crowns(init_tracker, game_id, game_id_str,
-                                        p1c, p1_won, p2c, p2_won, p1_cards, p2_cards):
+                                        p1c, p1_won, p2c, p2_won, p1_report, p2_report):
     """Inject GameFinished to both clients and fire the per-player game_finish
     trigger using AUTHORITATIVE crown counts reported by the mod.
 
     p1c / p2c : final crowns (= rounds won, 0/1/2) for slot P1 / P2.
     p1_won / p2_won : whether that slot won the match; neither in a draw.
-    p1_cards / p2_cards : template ids of the cards that slot played, for quests.
+    p1_report / p2_report : see _reports().
     Slot P1 maps to service_id_1, slot P2 maps to service_id_2.
     """
     await asyncio.sleep(0.5)  # let the last game action reach both clients first
@@ -790,9 +814,9 @@ async def _fire_game_finish_from_crowns(init_tracker, game_id, game_id_str,
     sid2 = str(init_tracker.get('service_id_2', ''))
     # P1 -> service_id_1, P2 -> service_id_2. rounds_won = that player's crowns.
     await _loop.run_in_executor(
-        None, trigger_broker_profile_progress, p1c, game_id, sid1, p1_won, p1_cards)
+        None, trigger_broker_profile_progress, p1c, game_id, sid1, p1_won, p1_report)
     await _loop.run_in_executor(
-        None, trigger_broker_profile_progress, p2c, game_id, sid2, p2_won, p2_cards)
+        None, trigger_broker_profile_progress, p2c, game_id, sid2, p2_won, p2_report)
 
 
 async def pipe(src, dst, label, dst_ctr: dict, src_ctr: dict, init_tracker: dict,
@@ -1003,7 +1027,7 @@ async def pipe(src, dst, label, dst_ctr: dict, src_ctr: dict, init_tracker: dict
                                 asyncio.ensure_future(_fire_game_finish_from_crowns(
                                     init_tracker, game_id, game_id_str,
                                     p1c, p1_won, p2c, p2_won,
-                                    crowns.get('c1', []), crowns.get('c2', [])))
+                                    *_reports(crowns)))
                             else:
                                 log.info("%s CrownsReport ignored (game_finish already triggered)", label)
                     except (ValueError, IndexError, UnicodeDecodeError, KeyError) as e:
@@ -1059,10 +1083,7 @@ async def pipe(src, dst, label, dst_ctr: dict, src_ctr: dict, init_tracker: dict
                     # This is a FALLBACK only. The authoritative round/crown source
                     # is the mod's CrownsReport (CommandID=0xF2), which fires
                     # _fire_game_finish_from_crowns with the real per-player crowns.
-                    # We give that report a grace window; if it never arrives (e.g.
-                    # an older client DLL that doesn't send it), we fire here with a
-                    # best-of-3 heuristic. This is intentionally only a safety net so
-                    # old clients still complete their outcome screen.
+                    # This is only a safety net for when that report never arrives.
                     if (type_id == TYPE_GAME and len(msg) > 8
                             and not init_tracker.get('game_finish_triggered')
                             and not init_tracker.get('game_finish_fallback_scheduled')):
@@ -1085,29 +1106,8 @@ async def pipe(src, dst, label, dst_ctr: dict, src_ctr: dict, init_tracker: dict
                                     game_id_str = str(game_id)
                                     log.info("%s PassRound->Results detected; scheduling fallback "
                                              "(awaiting CrownsReport) game_id=%s", label, game_id_str)
-
-                                    async def _delayed_fallback():
-                                        # Wait for the authoritative CrownsReport.
-                                        await asyncio.sleep(2.0)
-                                        async with init_tracker['lock']:
-                                            if init_tracker.get('game_finish_triggered'):
-                                                fire = False
-                                            else:
-                                                init_tracker['game_finish_triggered'] = True
-                                                fire = True
-                                        if not fire:
-                                            log.info("Fallback skipped: CrownsReport already handled game_id=%s",
-                                                     game_id_str)
-                                            return
-                                        # Winner slot unknown here; use a conservative
-                                        # heuristic (one side 2 crowns/win, other 1/loss)
-                                        # so old clients still get a sane outcome screen.
-                                        log.warning("CrownsReport not received; firing FALLBACK "
-                                                    "rewards (heuristic) game_id=%s", game_id_str)
-                                        await _fire_game_finish_from_crowns(
-                                            init_tracker, game_id, game_id_str,
-                                            2, True, 1, False)
-                                    asyncio.ensure_future(_delayed_fallback())
+                                    asyncio.ensure_future(_finish_without_report(
+                                        init_tracker, game_id, game_id_str))
                         except (ValueError, IndexError, UnicodeDecodeError):
                             pass
 

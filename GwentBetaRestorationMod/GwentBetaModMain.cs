@@ -1417,7 +1417,10 @@ namespace GwentBetaRestorationMod
                     return;
                 _lastReportedGameLogId = gameLogId;
 
+                int[] handCards = Network.AiMatch.HandCards(gc);
                 string json = "{\"p1\":" + p1Crowns + ",\"p2\":" + p2Crowns +
+                              ",\"rounds\":" + Network.AiMatch.FinishedRounds(gc) +
+                              ",\"h1\":" + handCards[1] + ",\"h2\":" + handCards[2] +
                               ",\"c1\":" + Network.AiMatch.CardsPlayed(gc, EPlayerId.P1) +
                               ",\"c2\":" + Network.AiMatch.CardsPlayed(gc, EPlayerId.P2) +
                               ",\"winner\":" + winner + ",\"game_id\":" + gameLogId + "}";

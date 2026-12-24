@@ -12,6 +12,7 @@ using GwentGameplay;
 using GwentGameplay.Settings;
 using GwentUnity;
 using GwentVisuals;
+using GwentWebServiceClient.Managers;
 using HarmonyLib;
 using MelonLoader;
 using Newtonsoft.Json;
@@ -268,7 +269,8 @@ namespace GwentBetaRestorationMod.Network
             __instance.GameLogId = _gameId;
             Player me = __instance.GameController.PlayerManager.LocalPlayer;
             Report(__instance.CombatResult.HumanPlayerResult == CombatResultType.Victory, me.Crowns,
-                CardsPlayed(__instance.GameController, me.Id), __instance.GameInstance.Settings.P2.Info.Name);
+                CardsPlayed(__instance.GameController, me.Id), FinishedRounds(__instance.GameController),
+                HandCards(__instance.GameController)[(int)me.Id], __instance.GameInstance.Settings.P2.Info.Name);
         }
 
         /// <summary>The template ids of the cards a player has played, as JSON. The server needs them
@@ -284,11 +286,28 @@ namespace GwentBetaRestorationMod.Network
             return JsonConvert.SerializeObject(cards);
         }
 
-        private static void Report(bool won, int roundsWon, string cardsPlayed, string opponent)
+        /// <summary>How many cards each player (P1 = 1, P2 = 2) played from the hand or as leader, counted by
+        /// the code the original server used for the XP.</summary>
+        internal static int[] HandCards(GameController game)
+        {
+            return (int[])AccessTools.Method(typeof(GameLogManagerHelper), "CountPlayedCards")
+                .Invoke(null, new object[] { game.Logger, game.BattleHistory.Entries });
+        }
+
+        /// <summary>Rounds played to the end. The one somebody gives up in is not.</summary>
+        internal static int FinishedRounds(GameController game)
+        {
+            int finished = 0;
+            foreach (RoundInfo round in game.RoundManager.Rounds) if (round != null && round.Finished) finished++;
+            return finished;
+        }
+
+        private static void Report(bool won, int roundsWon, string cardsPlayed, int rounds, int handCards, string opponent)
         {
             string url = DirectConnect.WebAddress + "/users/" + DirectConnect.UserId + "/ai_matches";
             byte[] body = Encoding.UTF8.GetBytes("{\"game_id\":" + _gameId + ",\"mode\":\"" + _mode + "\",\"won\":" +
                 (won ? "true" : "false") + ",\"rounds_won\":" + roundsWon + ",\"cards_played\":" + cardsPlayed +
+                ",\"rounds\":" + rounds + ",\"hand_cards\":" + handCards +
                 ",\"opponent\":" + JsonConvert.ToString(opponent) + "}");
             ulong id = _gameId;
             Thread thread = new Thread(delegate ()

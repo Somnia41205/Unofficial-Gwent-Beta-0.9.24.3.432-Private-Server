@@ -5,6 +5,7 @@
 Uses a temporary data folder and free ports, so it never touches a running
 server or its database.
 """
+import asyncio
 import base64
 import json
 import os
@@ -173,12 +174,29 @@ class Matches(Base):
         self.assertEqual((code, r["status"]), (200, "duplicate"))
         self.assertEqual(self.data(), first)
         self.assertEqual(len(sent), 1)
-        self.assertEqual((first["experience"], first["crown_pieces_today"], first["wins_today"]), (150, 2, 1))
+        self.assertEqual((first["experience"], first["crown_pieces_today"], first["wins_today"]), (75, 2, 1))
+
+    def test_xp(self):
+        for result, won, crowns, rounds, cards, xp in (
+                ("win 2:0", True, 2, 2, 13, 114), ("win 2:1", True, 2, 3, 16, 143), ("loss 1:2", False, 1, 3, 16, 93),
+                ("loss 0:2", False, 0, 2, 13, 64), ("draw", False, 2, 3, 16, 123), ("gave up in round 1", False, 0, 0, 2, 6),
+                ("opponent gave up in round 1", True, 2, 0, 2, 56)):
+            report = {"rounds": rounds, "hand_cards": cards, "cards_played": [1] * (cards + 4)}
+            self.assertEqual(server.match_xp(report, won, crowns), xp, result)
+        # an older mod: finished rounds from the result, and all cards
+        self.assertEqual(server.match_xp({"cards_played": [1] * 10}, False, 1), 45 + 30)
+        self.assertEqual(server.match_xp({}, True, 2), 75)
+
+    def test_xp_is_what_both_ways_of_reporting_bring(self):
+        report = {"won": False, "rounds_won": 1, "rounds": 3, "hand_cards": 16, "cards_played": [1] * 20}
+        call(INTERNAL + "/internal/game_finish", {"game_id": 510, "user_id": str(self.uid), **report})
+        call(f"{DIRECT}/users/{self.uid + 1}/ai_matches", {"game_id": 511, "mode": "quick", **report})
+        self.assertEqual([self.data(u)["experience"] for u in (self.uid, self.uid + 1)], [93, 93])
 
     def test_both_players_of_a_match_are_paid(self):
         self.finish(501)
         self.finish(501, rounds=1, won=False, uid=self.uid + 1)
-        self.assertEqual(self.data(self.uid + 1)["experience"], 50)
+        self.assertEqual(self.data(self.uid + 1)["experience"], 45)
         self.assertEqual(self.data(self.uid + 1)["wins_today"], 0)
         _, r = call(f"{GAME}/users/{self.uid}/opponents")
         self.assertEqual(r["items"][0]["user_id"], self.uid + 1)
@@ -245,7 +263,7 @@ class Matches(Base):
         for j in jobs:
             j.join()
         d = self.data()
-        # 15 lost matches x 25 XP (below level 2), 10 kegs
+        # 15 lost matches x 25 XP for two finished rounds (below level 2), 10 kegs
         self.assertEqual((d["experience"], d["inventory"], self.amount(1)), (375, {"1": 10}, 0))
 
 
@@ -477,6 +495,23 @@ class Ranked(Base):
         self.finish(game, rounds=0, won=False, uid=self.uid + 1)
         self.assertEqual((self.row()["points"], self.row(self.uid + 1)["points"]), (1060, 1440))
 
+    def test_what_the_relay_passes_on(self):
+        ws = unittest.mock.AsyncMock()
+        def finish(run):
+            tracker = {"lock": asyncio.Lock(), "ws1": ws, "ws2": ws, "service_id_1": 7, "service_id_2": 8,
+                       "ctr1": {"val": 0, "lock": asyncio.Lock()}, "ctr2": {"val": 0, "lock": asyncio.Lock()}}
+            with unittest.mock.patch.object(relay, "trigger_broker_profile_progress") as told, \
+                    unittest.mock.patch.object(relay.asyncio, "sleep", unittest.mock.AsyncMock()):
+                asyncio.run(run(tracker))
+            return [c.args for c in told.call_args_list]
+        self.assertEqual(relay._reports({"p1": 2, "c1": [5], "c2": [6, 7], "h1": 1, "h2": 2, "rounds": 3}),
+                         [{"cards_played": [5], "hand_cards": 1, "rounds": 3}, {"cards_played": [6, 7], "hand_cards": 2, "rounds": 3}])
+        self.assertEqual(relay._reports({"p1": 2, "c1": [5], "c2": []}), [{"cards_played": [5]}, {"cards_played": []}])
+        # without a report nobody is said to have won
+        self.assertEqual(finish(lambda t: relay._finish_without_report(t, 9, "9")),
+                         [(2, 9, "7", False, {}), (2, 9, "8", False, {})])
+        self.assertEqual(finish(lambda t: relay._finish_without_report({**t, "game_finish_triggered": True}, 9, "9")), [])
+
     def test_draw_between_two_people(self):
         self.assertEqual([relay.match_winners(w) for w in (1, 2, 3)], [(True, False), (False, True), (False, False)])
         for u, points in ((self.uid, 1000), (self.uid + 1, 1500)):
@@ -503,7 +538,7 @@ class Ranked(Base):
         self.assertEqual(call(DIRECT + "/settings")[1], {"ranked_ai": False})
         xp = self.data()["experience"]
         self.play(41)
-        self.assertEqual((self.row()["points"], self.row()["wins"], self.data()["experience"] - xp), (50, 1, 150))
+        self.assertEqual((self.row()["points"], self.row()["wins"], self.data()["experience"] - xp), (50, 1, 75))
         self.assertEqual((sent[-1]["season"]["score_from"], sent[-1]["season"]["score_to"]), (50, 50))
         self.pair()                                                     # people still count
         self.finish(int(time.time()))
@@ -791,11 +826,11 @@ class Arena(Base):
         for n in range(10):
             self.play(7000 + n, won=n != 4, cards=[132215] if n == 2 else [1])
             if n < 9:
-                self.assertEqual(self.data()["inventory"], {"1": 1} if n >= 2 else {})     # a level, no Arena reward yet
+                self.assertEqual(self.data()["inventory"], {"1": 1} if n >= 5 else {})     # a level, no Arena reward yet
         self.assertEqual(self.run_(), (9, 1, "complete"))
         d = self.data()
         self.assertEqual((d["crown_pieces_today"], d["wins_today"]), (1, 0))
-        self.assertEqual(d["experience"], 9 * 150 + 25)
+        self.assertEqual(d["experience"], 9 * 78 + 28)
         self.assertEqual(sorted(d["ranked_items"]), [28000, 38000, 48000])
         card = d["cards"][-1]["card_definition"]
         self.assertEqual((card["rarity"], card["premium"]), (8, True))
@@ -900,7 +935,7 @@ class Challenges(Base):
         d = self.data()
         self.assertEqual([c["card_definition"]["id"] for c in d["cards"]], [20257201] * 2)
         self.assertEqual(self.amount(1), 1000 + 50 + 15 + 15)   # challenge once, small daily reward twice
-        self.assertEqual((d["experience"], d["crown_pieces_today"], len(d["accomplishments"])), (300, 4, 1))
+        self.assertEqual((d["experience"], d["crown_pieces_today"], len(d["accomplishments"])), (128, 4, 1))
         self.assertEqual((len(sent[0]["cards"]), len(sent[1]["cards"])), (2, 0))
 
     def test_level_reward_is_paid_after_a_challenge(self):
