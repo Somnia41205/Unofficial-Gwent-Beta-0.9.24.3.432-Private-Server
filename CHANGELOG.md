@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.2
+
+- Midwinter Hunt was missing for almost everyone, the last beta doesn't include its data. The launcher installs it now
+
 ## 2.0.1
 
 - Windows Defender blocked the launcher (Wacatac.B!ml, false positive). Built differently now, otherwise the same as 2.0.0

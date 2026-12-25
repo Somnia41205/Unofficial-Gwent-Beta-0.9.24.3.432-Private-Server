@@ -1,7 +1,7 @@
 """
 What the launcher changes on the PC, and nothing else:
 
-  * files in the game folder: MelonLoader, the mod, two settings files
+  * files in the game folder: MelonLoader, the mod, two settings files, the data of the Midwinter Hunt
   * the Visual C++ runtime MelonLoader needs, if it is missing
   * on Linux, one entry in the settings of Wine or Proton, so that they load MelonLoader
   * removal of what launchers up to v1.0.3 left behind (they redirected the
@@ -38,6 +38,8 @@ GAME_FILES = {
     "GwentBetaRestorationMod.dll": os.path.join("Mods", "GwentBetaRestorationMod.dll"),
     os.path.join("settings", "config.json"): os.path.join("Gwent_Data", "StreamingAssets", "Settings", "config.json"),
     os.path.join("settings", "Launch.cfg"): os.path.join("Gwent_Data", "StreamingAssets", "Settings", "Launch.cfg"),
+    # from 0.9.18; the last beta came out after the event and no longer has it
+    os.path.join("events", "holidayevents"): os.path.join("Gwent_Data", "StreamingAssets", "AssetBundles", "holidayevents"),
 }
 # The game and MelonLoader write here while playing (logs, the player's choices).
 WRITABLE_FOLDERS = ("MelonLoader", "UserData")

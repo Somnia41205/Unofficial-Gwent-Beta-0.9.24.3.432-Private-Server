@@ -84,6 +84,15 @@ class Setup(unittest.TestCase):
         put(self.game, "Mods", "GwentBetaRestorationMod.dll", data=b"older")
         self.assertEqual(game_setup.todo(self.game), (["install the mod"], False))
 
+    def test_everything_to_install_is_built_in(self):
+        here = os.path.dirname(os.path.abspath(game_setup.__file__))
+        with open(os.path.join(here, "GwentBetaLauncher.spec"), encoding="utf-8") as f:
+            spec = f.read()
+        for name in game_setup.GAME_FILES:
+            source = name if os.path.dirname(name) else "GwentBetaRestorationMod/" + name
+            self.assertTrue(os.path.isfile(os.path.join(here, source)), source)
+            self.assertIn("('%s'" % (os.path.dirname(name) or source), spec)
+
     def test_read_only_game_folder(self):
         game_setup.run(self.game)
         path = os.path.join(self.game, "MelonLoader")

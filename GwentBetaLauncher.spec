@@ -19,6 +19,7 @@ info = v.VSVersionInfo(ffi=v.FixedFileInfo(filevers=numbers, prodvers=numbers), 
 datas = [
     ('GwentBetaRestorationMod/GwentBetaRestorationMod.dll', '.'),
     ('settings', 'settings'),
+    ('events', 'events'),
     ('server_host.txt', '.'),
     ('art/launcher.ico', 'art'),
     # The server, see host.py. The card data comes from the player's own game.
