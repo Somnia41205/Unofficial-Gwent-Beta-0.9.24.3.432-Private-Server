@@ -128,6 +128,7 @@ namespace GwentBetaRestorationMod
                         Patch_RequestPlayCardAction_ForceResolve.ApplyManually(_harmony);
                         Patch_TurnGameState_OnUpdate.ApplyManually(_harmony);
                         Patch_AGameState_HandleDirtyGameController.ApplyManually(_harmony);
+                        Patch_ReportPlayerStatusAction_ApplyImpl.ApplyManually(_harmony);
                         LoggerInstance.Msg("Timeout end-turn patches applied successfully.");
 
                     }
@@ -1623,9 +1624,10 @@ namespace GwentBetaRestorationMod
         // SetPlayersActive()" fires, completing the handshake exactly as a healthy turn does
         // (Active + timer started). We act on WHICHEVER player owns the stuck ready-request
         // (it may be the opponent, e.g. P2's ready-request during P1's turn).
-        private const int STUCK_TICKS = 45;
+        // Real time: 45 frames were only 0.3 s at 144 fps, less than a slow connection needs to answer.
+        private const int STUCK_MS = 2000;
         private static int _stuckTurnIndex = -1;   // RoundInfo.TurnIndex we last acted on
-        private static int _stuckCounter = 0;
+        private static int _stuckSince = 0;
         private static int _watchTurnIndex = -2;   // turn currently being watched
 
         static void Postfix(TurnGameState __instance)
@@ -1651,15 +1653,14 @@ namespace GwentBetaRestorationMod
                 if (stuckReady == null)
                 {
                     // No ready-request outstanding -> nothing to unstick; reset watcher.
-                    _watchTurnIndex = -2; _stuckCounter = 0;
+                    _watchTurnIndex = -2; _stuckTurnIndex = -1;
                     return;
                 }
 
                 // A ready-request exists. Count how long it has persisted this turn.
-                if (turnIndex != _watchTurnIndex) { _watchTurnIndex = turnIndex; _stuckCounter = 0; }
-                _stuckCounter++;
+                if (turnIndex != _watchTurnIndex) { _watchTurnIndex = turnIndex; _stuckSince = Environment.TickCount; }
 
-                if (_stuckCounter >= STUCK_TICKS && turnIndex != _stuckTurnIndex)
+                if (Environment.TickCount - _stuckSince >= STUCK_MS && turnIndex != _stuckTurnIndex)
                 {
                     _stuckTurnIndex = turnIndex;   // act at most once per turn
                     EPlayerId stuckPid = stuckReady.PlayerId;
@@ -1669,7 +1670,6 @@ namespace GwentBetaRestorationMod
                     SetPlayerStatusAction act = gc.ActionManager
                         .CreateAction<SetPlayerStatusAction>().Init(stuckPid, EPlayerStatus.Ready);
                     gc.ActionManager.ApplyAction(act);
-                    _stuckCounter = 0;
                     _watchTurnIndex = -2;
                     try
                     {
@@ -1685,6 +1685,31 @@ namespace GwentBetaRestorationMod
             catch { }
         }
 
+    }
+
+    // =========================================================================
+    // PATCH: ReportPlayerStatusAction.ApplyImpl  (prefix - a late "Ready" is ignored)
+    // =========================================================================
+    // At the start of a turn every player answers "Ready", then the host sets both to Active. If the
+    // unstick above did not wait for an answer, or if the question and "Active" arrive together after a
+    // hiccup of the connection, a player's own "Ready" is applied last and replaces Active. That player
+    // can pass then, but not pick up a card, until the turn runs out.
+    public static class Patch_ReportPlayerStatusAction_ApplyImpl
+    {
+        public static void ApplyManually(HarmonyLib.Harmony harmony)
+        {
+            harmony.Patch(AccessTools.Method(typeof(ReportPlayerStatusAction), "ApplyImpl"),
+                prefix: new HarmonyMethod(typeof(Patch_ReportPlayerStatusAction_ApplyImpl), nameof(Prefix)));
+        }
+
+        static bool Prefix(ReportPlayerStatusAction __instance)
+        {
+            if (__instance.Status != EPlayerStatus.Ready) return true;
+            GameController gc = __instance.GameController;
+            if (gc.PlayerManager.GetPlayer(__instance.PlayerId).Status <= EPlayerStatus.Ready) return true;
+            gc.RequestManager.AbortRequest<RequestPlayerReadyAction>(__instance.PlayerId);     // answered, too late
+            return false;
+        }
     }
 
     // =========================================================================

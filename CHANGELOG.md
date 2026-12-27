@@ -5,6 +5,7 @@
 - Better AI opponents in casual, ranked and practice. The weakest ones in casual and ranked are a lot stronger
 - Arena: AI opponents draft real decks instead of random ones, and get stronger the more you win
 - The AI handles decks like Arachas Consume much better, gives up lost rounds earlier and mulligans properly
+- Fixed: with a shaky connection you sometimes couldn't pick up a card until your turn ran out
 
 ## 2.0.3
 
