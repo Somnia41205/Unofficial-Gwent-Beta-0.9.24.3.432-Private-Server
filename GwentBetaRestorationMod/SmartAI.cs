@@ -113,7 +113,8 @@ namespace GwentBetaRestorationMod.Network
             int leader = 0;
             Location leaders = cards.BoardManager.GetLocation(opponent.Id, ELocation.Leader);
             if (leaders != null && leaders.Cards.Count > 0) leader = leaders.Cards[0].Template.Id;
-            List<int> guess = SmartAIDecks.Guess(game, opponent.FactionId, leader, seen, hidden.Count, random);
+            List<int> guess = SmartAIArena.Is(game, me) ? SmartAIArena.Guess(seen, hidden.Count, random)
+                                                        : SmartAIDecks.Guess(game, opponent.FactionId, leader, seen, hidden.Count, random);
             for (int i = 0; i < hidden.Count && i < guess.Count; i++)
             {
                 CardTemplate template = GameSharedData.Instance.GetSharedRuntimeTemplate(guess[i]).Template;
@@ -181,6 +182,16 @@ namespace GwentBetaRestorationMod.Network
         }
 
         // ---- answers -----------------------------------------------------------------------------
+
+        /// <summary>The cards this player already swapped in this mulligan. (The game's own list of them is lost on copies.)</summary>
+        internal static List<int> SwappedBefore(RequestMulliganAction request)
+        {
+            List<int> cards = new List<int>();
+            foreach (Card card in (List<Card>)Outgoing.GetValue(request)) cards.Add(card.Template.Id);
+            return cards;
+        }
+
+        private static readonly FieldInfo Outgoing = typeof(RequestMulliganAction).GetField("m_OutgoingCards", BindingFlags.Instance | BindingFlags.NonPublic);
 
         internal static List<Move> Options(GameController game, ARequestAction request)
         {

@@ -108,6 +108,8 @@ namespace GwentBetaRestorationMod.Network
     {
         private const int Size = 8;
         private static readonly int[] TableOf = { 0, 0, 1, 1, 2, 2, 0 };
+        /// <summary>What cards are worth together: these lists (see Position) multiplied with each other. Newer networks only.</summary>
+        private static readonly int[,] Pairs = { { 0, 2 }, { 0, 1 }, { 0, 4 }, { 0, 3 }, { 1, 2 }, { 2, 3 }, { 0, 0 }, { 2, 2 } };
         private readonly Dictionary<int, int> _row = new Dictionary<int, int>();
         private readonly float[][] _tables = new float[3][];
         private readonly Dictionary<int, float> _usual = new Dictionary<int, float>();
@@ -119,6 +121,7 @@ namespace GwentBetaRestorationMod.Network
         {
             BinaryReader reader = new BinaryReader(stream);
             int cards = reader.ReadInt32();
+            if (cards < 0) { cards = -cards; _widths[0] += Pairs.GetLength(0) * Size; }
             for (int i = 0; i < cards; i++) _row[reader.ReadInt32()] = i;
             for (int t = 0; t < 3; t++) _tables[t] = Floats(reader, cards * Size);
             _widths[1] = reader.ReadInt32(); _widths[2] = reader.ReadInt32();
@@ -148,11 +151,39 @@ namespace GwentBetaRestorationMod.Network
         internal float Rate(GameController game, EPlayerId me, EPlayerId mover)
         {
             _position.Read(game, me, mover);
+            return Rate(_position);
+        }
+
+        /// <summary>The same with a card of the hand swapped for one from the deck: the average over all that can come
+        /// (<paramref name="gone"/>: cards swapped before, the game doesn't give those again).</summary>
+        internal float Swapped(GameController game, EPlayerId me, int template, List<int> gone)
+        {
+            _position.Read(game, me, 0);
+            _position.Cards[1].Sort();      // so that not even the rounding depends on the real order
+            if (template == 0) return Rate(_position);
+            List<int> hand = _position.Cards[0], deck = _position.Cards[1], all = new List<int>(deck);
+            List<int> next = all.FindAll(x => x != template && !gone.Contains(x));
+            if (next.Count == 0) next = all;
+            hand.Remove(template); deck.Add(template);
+            Dictionary<int, int> copies = new Dictionary<int, int>();
+            foreach (int card in next) { int n; copies.TryGetValue(card, out n); copies[card] = n + 1; }
+            float sum = 0;
+            foreach (KeyValuePair<int, int> card in copies)
+            {
+                hand.Add(card.Key); deck.Remove(card.Key);
+                sum += card.Value * Rate(_position);
+                hand.RemoveAt(hand.Count - 1); deck.Add(card.Key);
+            }
+            return next.Count == 0 ? 0 : sum / next.Count;
+        }
+
+        internal float Rate(Position position)
+        {
             float[] x = new float[_widths[0]];
-            Array.Copy(_position.X, x, Position.Numbers);
+            Array.Copy(position.X, x, Position.Numbers);
             for (int l = 0; l < Position.Lists; l++)
             {
-                List<int> cards = _position.Cards[l];
+                List<int> cards = position.Cards[l];
                 float[] table = _tables[TableOf[l]];
                 float share = l == 1 ? (cards.Count == 0 ? 0 : 1f / cards.Count) : 1f; // the deck counts as an average draw
                 for (int c = 0; c < cards.Count; c++)
@@ -160,6 +191,11 @@ namespace GwentBetaRestorationMod.Network
                     int row = RowOf(cards[c]) * Size, at = Position.Numbers + l * Size;
                     for (int k = 0; k < Size; k++) x[at + k] += table[row + k] * share;
                 }
+            }
+            for (int at = Position.Numbers + Position.Lists * Size, i = at; i < x.Length; i++)
+            {
+                int pair = (i - at) / Size, k = (i - at) % Size;
+                x[i] = (float)Math.Tanh(x[Position.Numbers + Pairs[pair, 0] * Size + k] * x[Position.Numbers + Pairs[pair, 1] * Size + k] / 4);
             }
             for (int l = 0; l < 3; l++)
             {

@@ -138,7 +138,7 @@ namespace GwentBetaRestorationMod.Network
             GameController copy = SmartAI.Copy(game); // on the game's own thread: nothing moves meanwhile
             _thinking = true;
             _startedAt = Now;
-            _search = new SmartAISearch(_player.Id, _level, _judge.Rate, _judge.Usual, _random);
+            _search = new SmartAISearch(_player.Id, _level, _judge.Rate, _judge.Usual, _judge.Swapped, _random);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try { if (Started != null) Started(); _move = _search.Think(copy); if (Watch != null) Watch(_search, copy); }

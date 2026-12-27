@@ -22,8 +22,9 @@ namespace GwentBetaRestorationMod.Network
         internal bool Friendly;
         internal int Rank;                      // 0 to 21, also for players met outside ranked
 
-        /// <summary>Somebody to play against. <paramref name="rank"/> is the player's own, 0 to 21.</summary>
-        internal static FakePlayer Meet(EGameType mode, int rank, Random random)
+        /// <summary>Somebody to play against. <paramref name="rank"/> is the player's own, 0 to 21; <paramref name="wins"/>
+        /// those of the Arena run.</summary>
+        internal static FakePlayer Meet(EGameType mode, int rank, int wins, Random random)
         {
             int his;
             if (mode == EGameType.ranked)
@@ -31,6 +32,11 @@ namespace GwentBetaRestorationMod.Network
                 // like the matchmaking: close by, at times two ranks away
                 double off = random.NextDouble();
                 his = rank + (off < 0.5 ? 0 : off < 0.7 ? -1 : off < 0.9 ? 1 : off < 0.95 ? -2 : 2);
+            }
+            else if (mode == EGameType.arena)
+            {
+                // people with about as many wins; nobody there is a beginner
+                his = 13 + wins + random.Next(-1, 2);
             }
             else
             {

@@ -8,7 +8,7 @@ namespace GwentBetaRestorationMod.Network
         internal int Tries = 200;      // positions looked at for one play
         internal int Guesses = 4;      // different guesses about hidden cards for the best plays
         internal int Finalists = 5;    // plays compared again under those guesses
-        internal int Ahead;            // turns played on for each of those, by both sides
+        internal int Ahead;            // turns played on for each of those, by both sides (no level does: slow, and no longer better)
         internal int Replies = 5;      // plays tried on each of these turns
         internal float Thrift = 0.008f;// what a point costs that a card brings less than usual
         internal float Patience = 0.008f; // what playing the leader costs, for every other card in hand
@@ -30,24 +30,22 @@ namespace GwentBetaRestorationMod.Network
             while (at < Steps.Length - 2 && skill > Steps[at + 1][0]) at++;
             double[] low = Steps[at], high = Steps[at + 1];
             double part = (skill - low[0]) / (high[0] - low[0]);
-            bool strong = skill > 0.88;     // only the best look ahead to the end of the round
             return new SmartAILevel
             {
-                Tries = strong ? 80 : 110 + (int)(90 * skill),
-                Guesses = strong ? 5 : skill > 0.6 ? 4 : 2,
-                Finalists = strong ? 3 : 5 + (int)(13 * (1 - skill)),
-                Ahead = strong ? 20 : 0,
-                Replies = 5,
+                Tries = 110 + (int)(90 * skill),
+                Guesses = skill > 0.6 ? 4 : 2,
+                Finalists = 5 + (int)(13 * (1 - skill)),
                 Haste = (float)(low[1] + part * (high[1] - low[1])),
                 Greed = (float)(low[2] + part * (high[2] - low[2])),
                 Slip = (float)(low[3] + part * (high[3] - low[3]))
             };
         }
 
-        /// <summary>For a player of rank 0 to 21; people of the same rank differ a little.</summary>
+        /// <summary>For a player of rank 0 to 21; people of the same rank differ a little. Even the lowest ones know the
+        /// game (0.4 is "Normal" in Practice): anything weaker is no opponent for a real player.</summary>
         internal static SmartAILevel ForRank(int rank, Random random)
         {
-            return Of(rank / 21.0 + (random.NextDouble() - 0.5) * 0.16);
+            return Of(0.4 + 0.6 * rank / 21.0 + (random.NextDouble() - 0.5) * 0.16);
         }
     }
 }

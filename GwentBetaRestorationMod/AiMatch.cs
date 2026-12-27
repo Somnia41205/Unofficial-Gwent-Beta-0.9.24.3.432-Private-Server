@@ -43,7 +43,6 @@ namespace GwentBetaRestorationMod.Network
         private static float _searchingSince = -1f;     // < 0: not searching
         private static PopupData _offer;                // the open question, if any
         private static volatile bool _rankedAiCounts = true;    // the server's "ranked_ai" setting
-        private static volatile string _opponentDeck;      // for an AI in the Arena, a BattleDeck as JSON
         private static bool _startWhenCancelled;        // answered Yes, the search is ending
 
         private static BattleInstance _battle;          // the running AI match
@@ -152,11 +151,9 @@ namespace GwentBetaRestorationMod.Network
                 _startWhenCancelled = false;
                 if (__instance.GameType == EGameType.ranked)
                     Ask("/settings", answer => _rankedAiCounts = JObject.Parse(answer).Value<bool?>("ranked_ai") != false);
-                _opponentDeck = null;
-                if (arena) Ask("/arena/opponent", answer => _opponentDeck = answer);
             }
             float searched = Time.realtimeSinceStartup - _searchingSince;
-            if (dontAsk && (!arena || _opponentDeck != null || searched > 5f))
+            if (dontAsk && (!arena || searched > 1f))      // there the search has to get going first
             {
                 _startWhenCancelled = true;
                 __instance.CancelMatchmaking();
@@ -230,7 +227,7 @@ namespace GwentBetaRestorationMod.Network
         {
             if (!_startWhenCancelled) return true;
             _startWhenCancelled = false;
-            CreateBattle(EGameType.arena, __instance.CurrentArenaData.DeckData.ToBattleDeck());
+            CreateBattle(EGameType.arena, __instance.CurrentArenaData.DeckData.ToBattleDeck(), __instance.CurrentArenaData.GetMatchWins());
             // Go on as if the search had found somebody.
             object search = AccessTools.Field(typeof(AppArenaMatchmakingState), "m_MatchmakingState").GetValue(__instance);
             AccessTools.Property(typeof(BaseMatchmakingState), "CurrentState")
@@ -247,15 +244,15 @@ namespace GwentBetaRestorationMod.Network
             setup.OnDeckPicked.Invoke();
         }
 
-        /// <summary>arenaDeck: the player's; null for the deck selected in the collection.</summary>
-        private static void CreateBattle(EGameType mode, BattleDeck arenaDeck)
+        /// <summary>arenaDeck: the player's; null for the deck selected in the collection. wins: those of the Arena run.</summary>
+        private static void CreateBattle(EGameType mode, BattleDeck arenaDeck, int wins = 0)
         {
             BattleDefinition source = ASingleton<BattleDefinitionHolder>.Instance.GetRandomPracticeBattle();
             // A copy: the setters below write into the definition itself, and Practice shares it.
             BattleDefinition battle = UnityEngine.Object.Instantiate(source);
             battle.TopPlayer = null;                                        // it would replace the opponent set here
             battle.Settings.StartingPlayer = EStartingPlayer.CoinToss;      // in Practice the AI always starts
-            FakePlayer opponent = FakePlayer.Meet(mode, MyRank(), new System.Random());
+            FakePlayer opponent = FakePlayer.Meet(mode, MyRank(), wins, new System.Random());
             BattleDefinitionFactory players = BattleDefinitionFactory.Create(battle)
                 .SetPlayerInfoGOG(EPlayerId.P1).SetVanityCurrent(EPlayerId.P1)
                 .SetPlayerInfo(EPlayerId.P2, opponent.Info).SetDeck(EPlayerId.P2, opponent.Deck);
@@ -267,10 +264,10 @@ namespace GwentBetaRestorationMod.Network
             {
                 battle.InitializeBattleProperties(BattleDefinition.EBattleType.Arena);
                 players.SetDeck(EPlayerId.P1, arenaDeck);
-                if (_opponentDeck != null) players.SetDeck(EPlayerId.P2, JsonConvert.DeserializeObject<BattleDeck>(_opponentDeck));
+                players.SetDeck(EPlayerId.P2, SmartAIArena.For(opponent.Rank, new System.Random()));
             }
 
-            SmartAIMatches.SetNext(opponent.Level, opponent.Chatty, opponent.Friendly);
+            SmartAIMatches.SetNext(opponent.Level, opponent.Chatty, opponent.Friendly, arenaDeck != null);
             _battle = BattleSetupFactory.Create(EGameplaySetupMode.SinglePlayer, battle);
             _mode = mode.ToString();
             _gameId = (ulong)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;

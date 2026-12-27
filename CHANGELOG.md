@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.4
+
+- Better AI opponents in casual, ranked and practice. The weakest ones in casual and ranked are a lot stronger
+- Arena: AI opponents draft real decks instead of random ones, and get stronger the more you win
+- The AI handles decks like Arachas Consume much better, gives up lost rounds earlier and mulligans properly
+
 ## 2.0.3
 
 - AI opponents no longer keep playing cards when you've passed and they're ahead

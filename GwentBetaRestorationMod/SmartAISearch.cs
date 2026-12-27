@@ -15,6 +15,8 @@ namespace GwentBetaRestorationMod.Network
         internal delegate float Rating(GameController game, EPlayerId me, EPlayerId mover);
         /// <summary>Points a card brings on a good occasion; 0 if unknown.</summary>
         internal delegate float Worth(int template);
+        /// <summary>The rating after swapping a card (0: none).</summary>
+        internal delegate float Swapping(GameController game, EPlayerId me, int template, List<int> gone);
 
         private const float Failed = -1f;
 
@@ -35,6 +37,7 @@ namespace GwentBetaRestorationMod.Network
         private readonly Random _random;
         private readonly Rating _rate;
         private readonly Worth _worth;
+        private readonly Swapping _swapped;
         private readonly SmartAILevel _level;
         internal volatile bool Stop;
         internal int Looked;
@@ -51,15 +54,17 @@ namespace GwentBetaRestorationMod.Network
         private int _ahead;         // turns to play on; choosing targets is decided without that
         internal List<Play> Ranking = new List<Play>();
 
-        internal SmartAISearch(EPlayerId me, SmartAILevel level, Rating rate, Worth worth, Random random)
+        internal SmartAISearch(EPlayerId me, SmartAILevel level, Rating rate, Worth worth, Swapping swapped, Random random)
         {
-            _me = me; _level = level; _rate = rate; _worth = worth; _random = random;
+            _me = me; _level = level; _rate = rate; _worth = worth; _swapped = swapped; _random = random;
         }
 
         /// <summary>The best answer to the open request; <paramref name="real"/> is only copied, never changed.</summary>
         internal Move Think(GameController real)
         {
             Ranking.Clear(); Looked = 0; Outlook = 0;
+            RequestMulliganAction swap = SmartAI.Open(real, _me) as RequestMulliganAction;
+            if (swap != null) return Swap(real, swap);
             Node root = Look(Guessed(real));
             if (root == null) throw new Exception("nothing to decide: the match asks " + SmartAI.Open(real, _me) + ", the copy went on to " + _wentOnTo);
             if (root.Options.Count == 1) { Move only = root.Options[0]; Drop(root); return only; }
@@ -98,6 +103,29 @@ namespace GwentBetaRestorationMod.Network
             Ranking.Sort((x, y) => y.Value.CompareTo(x.Value));
             Compare(real, lead, thrifty);
             return Choose(canPass ? _level.Slip : _level.Slip * 0.3);
+        }
+
+        /// <summary>Which card to swap at the start of a round. We know our deck, so every card that can come is looked at.</summary>
+        private Move Swap(GameController real, RequestMulliganAction request)
+        {
+            List<int> gone = SmartAI.SwappedBefore(request);
+            foreach (Move move in SmartAI.Options(real, request))
+                Ranking.Add(new Play { Path = new List<Move> { move }, Value = _swapped(real, _me, move.What == Move.Kind.KeepHand ? 0 : move.Template, gone), Samples = 1 });
+            Looked = Ranking.Count;
+            float keep = Ranking.Find(x => x.Path[0].What == Move.Kind.KeepHand).Value;
+            Ranking.Sort((x, y) => y.Value.CompareTo(x.Value));
+            Move best = Choose(_level.Slip * 0.3);
+            if (best.What != Move.Kind.Mulligan || request.NumMulligans < 2) return best;
+            // With more swaps to come, first the one with the most copies in the deck: they can't be drawn any more then.
+            List<Card> deck = real.CardManager.BoardManager.GetLocation(_me, ELocation.Deck).Cards;
+            int most = deck.FindAll(x => x.Template.Id == best.Template).Count;
+            for (int i = 0; i < Ranking.Count && i < request.NumMulligans && Ranking[i].Value > keep; i++)
+            {
+                Move other = Ranking[i].Path[0];
+                int copies = deck.FindAll(x => x.Template.Id == other.Template).Count;
+                if (copies > most) { most = copies; best = other; }
+            }
+            return best;
         }
 
         /// <summary>A card that brings far less now than it usually does is better kept, and so is the leader while

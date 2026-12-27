@@ -13,7 +13,7 @@ namespace GwentBetaRestorationMod.Network
         private static readonly FieldInfo Module = AccessTools.Field(typeof(AIPlayer), "m_CurrentAIModule");
         private static SmartAILevel _next;
         private static float _chatty;
-        private static bool _friendly;
+        private static bool _friendly, _arena;
         private static bool _room;
 
         internal static void Apply(HarmonyLib.Harmony harmony)
@@ -23,10 +23,10 @@ namespace GwentBetaRestorationMod.Network
             harmony.Patch(AccessTools.Method(typeof(AIPlayer), "InitialiseAIModule"), postfix: new HarmonyMethod(typeof(SmartAIMatches), nameof(Created)));
         }
 
-        /// <summary>The next AI opponent plays like this; null leaves it to the game.</summary>
-        internal static void SetNext(SmartAILevel level, float chatty, bool friendly)
+        /// <summary>The next AI opponent plays like this; null leaves it to the game. The Arena's decks have a judge of their own.</summary>
+        internal static void SetNext(SmartAILevel level, float chatty, bool friendly, bool arena = false)
         {
-            _next = level; _chatty = chatty; _friendly = friendly;
+            _next = level; _chatty = chatty; _friendly = friendly; _arena = arena;
         }
 
         /// <summary>
@@ -50,7 +50,7 @@ namespace GwentBetaRestorationMod.Network
             try
             {
                 SmartAIJudge judge;     // one per match: an old match may still be thinking
-                using (MemoryStream stream = new MemoryStream(Convert.FromBase64String(SmartAIWeights.Data))) judge = new SmartAIJudge(stream);
+                using (MemoryStream stream = new MemoryStream(Convert.FromBase64String(_arena ? SmartAIArenaWeights.Data : SmartAIWeights.Data))) judge = new SmartAIJudge(stream);
                 SmartAIPlayer player = new SmartAIPlayer(level, judge, Environment.TickCount, _chatty, _friendly);
                 player.Initialise(__instance);
                 ((IAIModule)Module.GetValue(__instance)).CleanUp();
