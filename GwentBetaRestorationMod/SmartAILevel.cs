@@ -14,7 +14,7 @@ namespace GwentBetaRestorationMod.Network
         internal float Patience = 0.008f; // what playing the leader costs, for every other card in hand
         // the weaknesses of real people
         internal float Haste;          // how much they go for points now instead of the match: 0 to 1
-        internal float Greed;          // how often passing doesn't come to mind
+        internal float Greed;          // how often they don't think of giving up a round, or of leaving it while far ahead
         internal float Slip;           // how much worse (in chance to win) a play may be and still get picked at times
 
         // skill, haste, greed, slip: measured, see tools/ai-lab

@@ -156,7 +156,7 @@ namespace GwentBetaRestorationMod.Network
         private void Improvise(GameController game, ARequestAction request)
         {
             List<Move> options = SmartAI.Options(game, request);
-            if (options.Count == 0 || _answers > 3) SmartAI.Skip(_player, request);
+            if (options.Count == 0 || _answers > 3 || SmartAI.IsNewTurn(request) && SmartAI.HasWonRound(_player)) SmartAI.Skip(_player, request);
             else SmartAI.Answer(_player, request, options[_random.Next(options.Count)]);
         }
 

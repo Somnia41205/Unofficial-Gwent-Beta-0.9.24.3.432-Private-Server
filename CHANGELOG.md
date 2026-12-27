@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.3
+
+- AI opponents no longer keep playing cards when you've passed and they're ahead
+
 ## 2.0.2
 
 - Midwinter Hunt was missing for almost everyone, the last beta doesn't include its data. The launcher installs it now

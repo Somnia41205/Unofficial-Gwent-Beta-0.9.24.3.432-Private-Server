@@ -280,6 +280,12 @@ namespace GwentBetaRestorationMod.Network
             }
         }
 
+        /// <summary>The opponent has passed and we are ahead: passing wins the round, every further card would be a waste.</summary>
+        internal static bool HasWonRound(Player player)
+        {
+            return player.OpponentPlayer.HasPassed && player.CurrentScore > player.OpponentScore;
+        }
+
         /// <summary>Nothing left to choose from: tell the game to go on.</summary>
         internal static void Skip(Player player, ARequestAction request)
         {

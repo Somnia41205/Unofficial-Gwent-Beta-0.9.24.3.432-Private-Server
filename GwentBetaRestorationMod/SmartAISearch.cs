@@ -73,8 +73,8 @@ namespace GwentBetaRestorationMod.Network
             _ahead = SmartAI.IsNewTurn(SmartAI.Open(real, _me)) ? _level.Ahead : 0;
             bool canPass = root.Options[last].What == Move.Kind.Pass;
             bool greedy = _random.NextDouble() < _level.Greed;
-            // won already: every further card would be a waste
-            if (canPass && !greedy && player.OpponentPlayer.HasPassed && lead > 0) { Outlook = 1; Move pass = root.Options[last]; Drop(root); return pass; }
+            // not even a beginner plays on then
+            if (canPass && SmartAI.HasWonRound(player)) { Outlook = 1; Move pass = root.Options[last]; Drop(root); return pass; }
             List<Move>[] bestPath = new List<Move>[root.Options.Count];
             int[] leads = new int[root.Options.Count];
             while (root.Open > 0 && Looked < _level.Tries && !Stop)
